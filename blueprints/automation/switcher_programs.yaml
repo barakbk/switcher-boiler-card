@@ -1,0 +1,151 @@
+blueprint:
+  name: Switcher programs
+  description: >-
+    Starts a Switcher boiler when one of its programs begins. A program is a schedule helper
+    with the program label; each block of the schedule is one run, and the boiler runs until
+    the block ends (1 to 150 minutes). A block whose data has `enabled: false` is skipped.
+    A block whose data has a `date` (YYYY-MM-DD) is a one-time run and only runs on that date.
+    A run that is already going is never shortened. Made for the Switcher Boiler card, which
+    creates and edits the programs.
+  domain: automation
+  author: barakbk
+  source_url: https://github.com/barakbk/switcher-boiler-card/blob/main/blueprints/automation/switcher_programs.yaml
+  homeassistant:
+    # schedule.block_started got its current name in 2026.7.
+    min_version: "2026.7.0"
+  input:
+    boiler:
+      name: Boiler
+      description: The Switcher water heater.
+      selector:
+        entity:
+          filter:
+            - integration: switcher_kis
+              domain: switch
+    program_label:
+      name: Program label
+      description: >-
+        Schedules with this label are programs. Don't hide them: Home Assistant skips hidden
+        entities when a trigger targets a label, so a hidden program would never run.
+      default: boiler_program
+      selector:
+        label: {}
+    problems:
+      name: When something goes wrong
+      icon: mdi:alert-circle-outline
+      collapsed: true
+      input:
+        wait_minutes:
+          name: Wait for the boiler
+          description: If the boiler is offline when a program starts, how long to wait for it before each of the two attempts.
+          default: 5
+          selector:
+            number:
+              min: 1
+              max: 30
+              unit_of_measurement: min
+              mode: box
+        on_failure:
+          name: If a program couldn't start
+          description: Runs after two failed attempts. The variables program_name and boiler can be used in messages.
+          default:
+            - action: persistent_notification.create
+              data:
+                title: Boiler program didn't start
+                message: "{{ program_name }} couldn't start the boiler. Check that it's online."
+          selector:
+            action: {}
+
+mode: parallel
+max: 10
+
+variables:
+  boiler: !input boiler
+  program_label: !input program_label
+  wait_minutes: !input wait_minutes
+  # The Switcher's "shutdown time" sensor is the only timestamp sensor on its device.
+  shutdown_sensor: >-
+    {{ device_entities(device_id(boiler)) | select('match', 'sensor\.')
+       | select('is_state_attr', 'device_class', 'timestamp') | first | default('') }}
+
+triggers:
+  - trigger: schedule.block_started
+    id: block
+    target:
+      label_id: !input program_label
+    options:
+      behavior: each
+    note: One trigger for every program; a program added later is picked up through its label with no edit here.
+  - trigger: homeassistant
+    event: start
+    id: start
+    note: Catch-up. A run whose start was missed while Home Assistant was restarting still gets its remaining time.
+
+actions:
+  - variables:
+      programs: >-
+        {% if trigger.id == 'block' %}{{ [trigger.entity_id] }}
+        {%- else %}{{ label_entities(program_label) | select('match', 'schedule\.') | list }}{% endif %}
+      min_left_s: "{{ 30 if trigger.id == 'block' else 120 }}"
+    note: A started block is one program; after a restart, every program is checked.
+  - repeat:
+      for_each: "{{ programs }}"
+      sequence:
+        - variables:
+            program: "{{ repeat.item }}"
+            program_name: "{{ state_attr(repeat.item, 'friendly_name') or repeat.item }}"
+            block_end: "{{ state_attr(repeat.item, 'next_event') }}"
+            started: false
+            skip: false
+          note: >-
+            While a block runs, the schedule's next_event is the end of that block, and the
+            block's data (enabled, date) shows as attributes.
+        - if:
+            - condition: template
+              value_template: >-
+                {{ is_state(program, 'on') and state_attr(program, 'enabled') != false
+                   and (state_attr(program, 'date') | default('', true) | string)
+                       in ['', 'None', now().strftime('%Y-%m-%d')]
+                   and block_end is not none
+                   and as_timestamp(block_end, 0) - as_timestamp(now()) > min_left_s }}
+          then:
+            - repeat:
+                sequence:
+                  - wait_template: "{{ not is_state(boiler, 'unavailable') }}"
+                    timeout:
+                      minutes: "{{ wait_minutes }}"
+                    note: An offline boiler gets a few minutes to come back (Wi-Fi blips are short).
+                  - variables:
+                      minutes: >-
+                        {{ [[((as_timestamp(block_end) - as_timestamp(now())) / 60) | round(0) | int, 1] | max, 150] | min }}
+                      running_until: >-
+                        {{ as_timestamp(states(shutdown_sensor), 0) if shutdown_sensor and is_state(boiler, 'on') else 0 }}
+                      skip: >-
+                        {{ running_until >= as_timestamp(block_end) - 60
+                           or as_timestamp(block_end) - as_timestamp(now()) < 30 }}
+                    note: >-
+                      Never shorten a run that is already going (started by hand or by another
+                      program), and don't start once the block is over. 150 min is the Switcher's
+                      longest timer.
+                  - if: "{{ not skip }}"
+                    then:
+                      - action: switcher_kis.turn_on_with_timer
+                        target:
+                          entity_id: "{{ boiler }}"
+                        data:
+                          timer_minutes: "{{ minutes }}"
+                        continue_on_error: true
+                        note: The Switcher's own timer ends the run, so there is no turn-off step to miss.
+                      - wait_template: >-
+                          {{ is_state(boiler, 'on') and (not shutdown_sensor
+                             or as_timestamp(states(shutdown_sensor), 0) >= as_timestamp(block_end) - 120) }}
+                        timeout:
+                          seconds: 30
+                        note: Started means on, with the new end time showing (the device reports it a few seconds later).
+                      - variables:
+                          started: "{{ wait.completed }}"
+                until: "{{ skip or started or repeat.index >= 2 }}"
+              note: First attempt, and one retry.
+            - if: "{{ not skip and not started }}"
+              then: !input on_failure
+              note: Both attempts failed.
