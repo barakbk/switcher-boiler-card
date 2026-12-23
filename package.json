@@ -1,6 +1,6 @@
 {
   "name": "switcher-boiler-card",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "Home Assistant card for a Switcher water heater: timer wheel, quick timers, auto-off, weekly programs and history. Local only.",
   "license": "MIT",
   "type": "module",

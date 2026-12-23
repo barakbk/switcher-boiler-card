@@ -67,8 +67,18 @@ export function setSpeed(hass: States, speedEntities: string[], value: number): 
   return call("number", "set_value", targets, { value: Math.round(value) });
 }
 
+/** Sends the calls together. For calls that don't depend on each other, such as one room's lights. */
 export async function runCalls(hass: Pick<HassLike, "callService">, calls: ServiceCall[]): Promise<void> {
   await Promise.all(calls.map((c) => hass.callService(c.domain, c.service, c.data, c.target)));
+}
+
+/**
+ * Sends the calls one after another, each after the previous one has finished, and stops at the
+ * first that fails. For calls whose order matters, such as a pause starting its timer before the
+ * "paused until resumed" switch goes off (otherwise an automation sees no pause in between).
+ */
+export async function runCallsInOrder(hass: Pick<HassLike, "callService">, calls: ServiceCall[]): Promise<void> {
+  for (const c of calls) await hass.callService(c.domain, c.service, c.data, c.target);
 }
 
 /**

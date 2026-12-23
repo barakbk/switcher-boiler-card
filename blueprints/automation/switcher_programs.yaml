@@ -129,6 +129,8 @@ actions:
                       longest timer.
                   - if: "{{ not skip }}"
                     then:
+                      - variables:
+                          was_on: "{{ is_state(boiler, 'on') }}"
                       - action: switcher_kis.turn_on_with_timer
                         target:
                           entity_id: "{{ boiler }}"
@@ -137,11 +139,15 @@ actions:
                         continue_on_error: true
                         note: The Switcher's own timer ends the run, so there is no turn-off step to miss.
                       - wait_template: >-
-                          {{ is_state(boiler, 'on') and (not shutdown_sensor
+                          {{ is_state(boiler, 'on') and (not was_on or not shutdown_sensor
                              or as_timestamp(states(shutdown_sensor), 0) >= as_timestamp(block_end) - 120) }}
                         timeout:
-                          seconds: 30
-                        note: Started means on, with the new end time showing (the device reports it a few seconds later).
+                          seconds: 90
+                        note: >-
+                          Started means on. From off, the switch turning on is enough: the shutdown
+                          time can report much later, and waiting for it gave a second start and a
+                          false alert. Already on (a shorter run), only the new end time shows that
+                          the timer took, so that waits for the shutdown time.
                       - variables:
                           started: "{{ wait.completed }}"
                 until: "{{ skip or started or repeat.index >= 2 }}"

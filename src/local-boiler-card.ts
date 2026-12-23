@@ -10,23 +10,19 @@ import {
   buildRuns, currentRunStart, dateOf, dayHeading, energyByDay, formatLength, KIND_LABEL, programName, runDetail, startOfDate, summariseDays, userNames,
   type HistoryPoint, type LogbookEntry, type Run, type RunKind, type StatHour,
 } from "./shared/core/history";
-import {
-  addDays, blocksToRows, configFor, dateLabel, daysLabel, DEFAULT_PROGRAM_LABEL, defaultProgramName, displayName, isDate,
-  lengthChoices, localNow, nameTaken, nextOccurrence, onceIsOver, onceStartPassed, PROGRAM_PREFIX, programEntities, rowsToBlocks,
-  scheduleName, setRowEnabled, splitFinished, startFromNow, validateRows, VALIDATION_TEXT, WEEK_FROM_SUNDAY, weekdayOf,
-  type LocalNow, type ProgramRow, type ScheduleConfig, type Weekday,
-} from "./shared/core/programs";
+import { addDays, BOILER_PROGRAMS, weekdayOf, type Weekday } from "./shared/core/programs";
 import { clockTime, formatRemaining } from "./shared/core/time";
-import { isAvailable, type HassLike } from "./shared/core/types";
+import type { HassLike } from "./shared/core/types";
 import { commitFor, DEFAULT_ANCHORS, ringFill, TIMER_MAX, WHEEL_MAX, type WheelCommit } from "./shared/core/wheel";
 import { defineOnce } from "./shared/ui/define";
 import { errorText, ToastController } from "./shared/ui/feedback";
+import { programStyles, ProgramsController } from "./shared/ui/programs";
 import { sharedStyles } from "./shared/ui/shared-styles";
 import { boilerStyles } from "./styles";
 import type { WheelValueEvent } from "./wheel";
 import "./wheel";
 
-export const BOILER_CARD_VERSION = "0.10.1";
+export const BOILER_CARD_VERSION = "0.10.2";
 
 export interface BoilerCardConfig {
   type: string;
@@ -94,53 +90,24 @@ export const DEFAULT_AUTOMATION = "automation.boiler_run_programs";
 export const DEFAULT_PRESETS: readonly number[] = [15, 30, 45, 60];
 /** The Switcher reports the new shutdown time about 4 s after a command (Phase 0, P6). */
 export const PENDING_TIMEOUT_MS = 10_000;
-const PROGRAM_ICON = "mdi:water-boiler";
 
 const DAY_SHORT: Record<Weekday, string> = {
   sunday: "Sun", monday: "Mon", tuesday: "Tue", wednesday: "Wed", thursday: "Thu", friday: "Fri", saturday: "Sat",
 };
-
-interface Draft {
-  name: string;
-  /** A one-time run on `date` instead of a weekly run on `days`. */
-  once: boolean;
-  days: Weekday[];
-  date: string;
-  start: string;
-  minutes: number;
-  enabled: boolean;
-}
-
-interface Sheet {
-  /** null: a new program. */
-  entityId: string | null;
-  /** Which run of the program is being edited; null: a new run. */
-  row: number | null;
-  draft: Draft;
-  errors: string[];
-  confirmDelete: boolean;
-  busy: boolean;
-}
-
 export class LocalBoilerCard extends LitElement {
   static override properties = {
     _config: { state: true },
     _drag: { state: true },
-    _sheet: { state: true },
-    _configs: { state: true },
     _tab: { state: true },
     _history: { state: true },
     _filter: { state: true },
     _allDays: { state: true },
   };
 
-  static override styles = [sharedStyles, boilerStyles];
+  static override styles = [sharedStyles, programStyles, boilerStyles];
 
   declare _config: BoilerCardConfig | undefined;
   declare _drag: number | undefined;
-  declare _sheet: Sheet | null;
-  /** Stored program schedules (admins only); null until loaded. */
-  declare _configs: ScheduleConfig[] | null;
   declare _tab: Tab;
   /** The History tab's data: read when the tab is opened, never before. */
   declare _history: HistoryState;
@@ -156,13 +123,12 @@ export class LocalBoilerCard extends LitElement {
   private _hass?: HassLike;
   private ents: BoilerEntities | null = null;
   private relevant = new Set<string>();
-  private programIds: string[] = [];
   private pending: BoilerPending | null = null;
   private pendingTimer: ReturnType<typeof setTimeout> | null = null;
   private autoOffPending: { minutes: number; timer: ReturnType<typeof setTimeout> } | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private toasts = new ToastController(this);
-  private loading: Promise<void> | null = null;
+  private programs = new ProgramsController(this, { kind: BOILER_PROGRAMS, automation: DEFAULT_AUTOMATION });
   private historyLoading: Promise<void> | null = null;
   private historyTimer: ReturnType<typeof setTimeout> | null = null;
   /** The run's start from the logbook, read once for each value of the switch's last_changed. */
@@ -172,8 +138,6 @@ export class LocalBoilerCard extends LitElement {
     super();
     this._config = undefined;
     this._drag = undefined;
-    this._sheet = null;
-    this._configs = null;
     this._tab = "control";
     this._history = { loading: false, error: null, data: null };
     this._filter = "all";
@@ -277,10 +241,6 @@ export class LocalBoilerCard extends LitElement {
 
   // ------------------------------------------------------------------ derived data
 
-  private get label(): string {
-    return this._config?.program_label ?? DEFAULT_PROGRAM_LABEL;
-  }
-
   private get automation(): string {
     return this._config?.automation ?? DEFAULT_AUTOMATION;
   }
@@ -300,32 +260,14 @@ export class LocalBoilerCard extends LitElement {
     }
     const price = findPriceEntity(hass, this._config.price);
     if (price) ids.add(price);
-    const programs = this._config.show_programs === false ? [] : programEntities(hass, this.label);
-    programs.forEach((p) => ids.add(p));
+    this.programs.options = { ...this.programs.options, label: this._config.program_label, automation: this.automation };
+    for (const p of this.programs.sync(hass, this._config.show_programs !== false)) ids.add(p);
     this.relevant = ids;
-    const programsChanged = programs.join() !== this.programIds.join();
-    this.programIds = programs;
-    if (programsChanged || this._configs === null) void this.loadConfigs();
-  }
-
-  /** Read the stored schedules (admins only: the schedule API needs admin rights). */
-  loadConfigs(): Promise<void> {
-    const hass = this._hass;
-    if (!hass || !this.admin || this.programIds.length === 0) return Promise.resolve();
-    const run = (async () => {
-      try {
-        this._configs = await hass.callWS<ScheduleConfig[]>({ type: "schedule/list" });
-      } catch (err) {
-        this.showToast(`Couldn't read the programs${errorText(err) ? `: ${errorText(err)}` : ""}`);
-      }
-    })();
-    this.loading = run;
-    return run;
   }
 
   /** Resolves once the programs have been read (for tests). */
   get programsLoaded(): Promise<void> {
-    return this.loading ?? Promise.resolve();
+    return this.programs.loaded;
   }
 
   /** Resolves once the history has been read (for tests). */
@@ -425,11 +367,6 @@ export class LocalBoilerCard extends LitElement {
     return clockTime(ms, this._hass?.config?.time_zone);
   }
 
-  /** Today's date and time of day where the boiler is (Home Assistant's time zone). */
-  private now(): LocalNow {
-    return localNow(this.clock(), this._hass?.config?.time_zone);
-  }
-
   /**
    * When the run going now started. The switch's last_changed is the first guess, but a restart or a
    * short Wi-Fi drop-out resets it, so the start is read once from the logbook for each new
@@ -485,6 +422,11 @@ export class LocalBoilerCard extends LitElement {
 
   private showToast(text: string): void {
     this.toasts.show(text);
+  }
+
+  /** For the programs: the same toast. */
+  toast(text: string): void {
+    this.showToast(text);
   }
 
   private setPending(pending: BoilerPending | null): void {
@@ -574,244 +516,17 @@ export class LocalBoilerCard extends LitElement {
     }
   }
 
-  private moreInfo(entityId: string): void {
-    this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
-  }
-
-  // ------------------------------------------------------------------ program actions
-
-  private rowsOf(entityId: string): { config: ScheduleConfig; rows: ProgramRow[] } | null {
-    if (!this._hass || !this._configs) return null;
-    const config = configFor(this._hass, entityId, this._configs);
-    return config ? { config, rows: blocksToRows(config) } : null;
-  }
-
-  private async writeProgram(config: ScheduleConfig, name: string, rows: ProgramRow[]): Promise<void> {
-    await this._hass!.callWS({
-      type: "schedule/update",
-      schedule_id: config.id,
-      name,
-      icon: config.icon ?? PROGRAM_ICON,
-      ...rowsToBlocks(rows),
-    });
-  }
-
-  private async toggleRow(entityId: string, index: number): Promise<void> {
-    const found = this.rowsOf(entityId);
-    if (!found) return;
-    const current = found.rows[index]!;
-    const rows = setRowEnabled(found.rows, index, !current.enabled);
-    // Show the change at once; the stored copy is read back after the write.
-    this._configs = this._configs!.map((c) => (c === found.config ? { ...c, ...rowsToBlocks(rows) } : c));
-    try {
-      await this.writeProgram(found.config, found.config.name, rows);
-    } catch (err) {
-      this.showToast(`Couldn't change the program${errorText(err) ? `: ${errorText(err)}` : ""}`);
-    }
-    await this.loadConfigs();
-  }
-
-  private openSheet(entityId: string | null, row: number | null): void {
-    let draft: Draft;
-    const found = entityId ? this.rowsOf(entityId) : null;
-    const existing = found && row !== null ? found.rows[row] : undefined;
-    const now = this.now();
-    if (found && existing) {
-      // A one-time run that finished while it was being opened: offer the next possible date.
-      const over = onceIsOver(existing, now);
-      const date = existing.date && !over ? existing.date : nextOccurrence(existing.start, now);
-      draft = {
-        name: displayName(found.config.name), once: !!existing.date, days: [...existing.days], date, start: existing.start,
-        minutes: existing.minutes, enabled: over ? true : existing.enabled,
-      };
-    } else {
-      // A new program starts from now: the next minute, on that minute's day.
-      const { start, date } = startFromNow(now);
-      draft = {
-        name: found ? displayName(found.config.name) : "", once: false, days: [weekdayOf(date)], date,
-        start, minutes: 60, enabled: true,
-      };
-    }
-    this._sheet = { entityId, row: existing ? row : null, draft, errors: [], confirmDelete: false, busy: false };
-  }
-
-  /** Weekly ↔ once. A fresh switch to "once" picks the next time the start comes round. */
-  private setOnce(once: boolean): void {
-    const draft = this._sheet!.draft;
-    if (draft.once === once) return;
-    this.editDraft(once ? { once, date: nextOccurrence(draft.start, this.now()) } : { once });
-  }
-
-  private closeSheet = () => {
-    this._sheet = null;
-  };
-
-  private editDraft(patch: Partial<Draft>): void {
-    if (!this._sheet) return;
-    this._sheet = { ...this._sheet, draft: { ...this._sheet.draft, ...patch }, errors: [], confirmDelete: false };
-  }
-
-  private toggleDay(day: Weekday): void {
-    const days = this._sheet!.draft.days;
-    this.editDraft({ days: days.includes(day) ? days.filter((d) => d !== day) : [...days, day] });
-  }
-
-  private async save(): Promise<void> {
-    const sheet = this._sheet;
-    const hass = this._hass;
-    if (!sheet || !hass || sheet.busy) return;
-    const { draft } = sheet;
-    const once = draft.once && isDate(draft.date);
-    const row: ProgramRow = once
-      ? { days: [weekdayOf(draft.date)], date: draft.date, start: draft.start, minutes: Number(draft.minutes), enabled: draft.enabled }
-      : { days: draft.days, start: draft.start, minutes: Number(draft.minutes), enabled: draft.enabled };
-    const found = sheet.entityId ? this.rowsOf(sheet.entityId) : null;
-    if (sheet.entityId && !found) {
-      this._sheet = { ...sheet, errors: ["This program can't be edited here (it isn't stored in the Home Assistant interface)."] };
-      return;
-    }
-    const rows = found ? [...found.rows] : [];
-    if (sheet.row !== null) rows[sheet.row] = row;
-    else rows.push(row);
-    const errors = new Set(validateRows(rows).map((e) => VALIDATION_TEXT[e.code]));
-    if (draft.once && !once) errors.add(VALIDATION_TEXT["bad-date"]);
-    else if (once && !errors.has(VALIDATION_TEXT["bad-time"]) && onceStartPassed(row, this.now())) {
-      errors.add("That time has already passed. Pick a later time or another day.");
-    }
-    // Left empty: a new program gets the next free default name, an existing one keeps its own.
-    const others = this.programNames(sheet.entityId);
-    const typed = draft.name.trim();
-    const name = typed || (found ? displayName(found.config.name) : defaultProgramName(draft.once, others));
-    if (typed && nameTaken(typed, others)) errors.add(`There's already a program called “${typed}”.`);
-    if (errors.size > 0) {
-      this._sheet = { ...sheet, errors: [...errors] };
-      return;
-    }
-    this._sheet = { ...sheet, busy: true, errors: [] };
-    try {
-      if (found) {
-        const full = found.config.name.startsWith(PROGRAM_PREFIX) || !found.config.name ? PROGRAM_PREFIX + name : name;
-        await this.writeProgram(found.config, full, rows);
-      } else {
-        await this.createProgram(PROGRAM_PREFIX + name, rows);
-      }
-      this._sheet = null;
-      await this.loadConfigs();
-    } catch (err) {
-      this._sheet = { ...sheet, busy: false, errors: [`Couldn't save${errorText(err) ? `: ${errorText(err)}` : ""}`] };
-    }
-  }
-
-  /** A new program: a schedule helper, then the program label (never hidden: hidden ones don't run). */
-  private async createProgram(name: string, rows: ProgramRow[]): Promise<void> {
-    const hass = this._hass!;
-    const label = this.label;
-    const labels = await hass.callWS<{ label_id: string }[]>({ type: "config/label_registry/list" });
-    if (!labels.some((l) => l.label_id === label)) {
-      await hass.callWS({ type: "config/label_registry/create", name: label === DEFAULT_PROGRAM_LABEL ? "Boiler program" : label, icon: PROGRAM_ICON });
-    }
-    const created = await hass.callWS<{ id: string }>({ type: "schedule/create", name, icon: PROGRAM_ICON, ...rowsToBlocks(rows) });
-    const entityId = await this.waitForSchedule(created.id, name);
-    const current = this._hass!.entities[entityId]?.labels ?? [];
-    await hass.callWS({ type: "config/entity_registry/update", entity_id: entityId, labels: [...new Set([...current, label])] });
-  }
-
-  private async waitForSchedule(id: string, name: string): Promise<string> {
-    for (let i = 0; i < 50; i++) {
-      const hass = this._hass!;
-      if (hass.entities[`schedule.${id}`]) return `schedule.${id}`;
-      const byName = Object.keys(hass.entities).find((e) => e.startsWith("schedule.") && scheduleName(hass, e) === name && !hass.entities[e]!.labels.includes(this.label));
-      if (byName) return byName;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    throw new Error("the new program didn't appear in Home Assistant");
-  }
-
-  /** The names of the programs, as the card shows them, leaving out `except` (the one being edited). */
-  private programNames(except: string | null): string[] {
-    const hass = this._hass!;
-    return this.programIds.filter((id) => id !== except).map((id) => displayName(scheduleName(hass, id)));
-  }
-
-  /** Programs whose removal is under way or failed: not tried again until the programs are read again. */
-  private removing = new Set<string>();
-
-  /**
-   * One-time runs that have finished are removed: the run from its program, or the whole program
-   * (the schedule helper) when nothing else is left in it. Admins only (the schedule API needs
-   * admin rights), and never the program open in the sheet. Another dashboard may get there
-   * first; reading the programs again shows that.
-   */
-  private removeFinished(): void {
-    const hass = this._hass;
-    if (!hass || !this.admin || !this._configs) return;
-    const now = this.now();
-    for (const id of this.programIds) {
-      if (this._sheet?.entityId === id) continue;
-      const found = this.rowsOf(id);
-      if (!found || this.removing.has(found.config.id)) continue;
-      const { keep, finished } = splitFinished(found.rows, now);
-      if (finished.length === 0) continue;
-      this.removing.add(found.config.id);
-      const scheduleId = found.config.id;
-      void (async () => {
-        let error: unknown = null;
-        try {
-          if (keep.length === 0) await hass.callWS({ type: "schedule/delete", schedule_id: scheduleId });
-          else await this.writeProgram(found.config, found.config.name, keep);
-        } catch (err) {
-          error = err;
-        }
-        // Read the programs again before letting go, so a render in between doesn't try twice.
-        await this.loadConfigs();
-        const after = this._configs?.find((c) => c.id === scheduleId);
-        // Already gone (another dashboard removed it) is fine; still there after an error is worth saying.
-        if (error && after && splitFinished(blocksToRows(after), this.now()).finished.length > 0) {
-          this.showToast(`Couldn't remove the finished program ${displayName(found.config.name)}${errorText(error) ? `: ${errorText(error)}` : ""}`);
-          return; // stays in `removing`: not tried again until the card is opened again
-        }
-        this.removing.delete(scheduleId);
-      })();
-    }
-  }
-
-  private async deleteRun(): Promise<void> {
-    const sheet = this._sheet;
-    if (!sheet || !sheet.entityId || sheet.row === null || sheet.busy) return;
-    if (!sheet.confirmDelete) {
-      this._sheet = { ...sheet, confirmDelete: true };
-      return;
-    }
-    const found = this.rowsOf(sheet.entityId);
-    if (!found) return;
-    this._sheet = { ...sheet, busy: true };
-    try {
-      if (found.rows.length <= 1) {
-        await this._hass!.callWS({ type: "schedule/delete", schedule_id: found.config.id });
-      } else {
-        await this.writeProgram(found.config, found.config.name, found.rows.filter((_, i) => i !== sheet.row));
-      }
-      this._sheet = null;
-      await this.loadConfigs();
-    } catch (err) {
-      this._sheet = { ...sheet, busy: false, confirmDelete: false, errors: [`Couldn't delete${errorText(err) ? `: ${errorText(err)}` : ""}`] };
-    }
-  }
-
   // ------------------------------------------------------------------ rendering
 
   protected override updated(): void {
     this.syncTicker();
     this.syncRunStart();
-    this.removeFinished();
     // A select keeps the option the user picked; show what the device confirmed instead.
     const select = this.renderRoot.querySelector<HTMLSelectElement>(".reading select");
     if (select && this.ents && this._hass) {
       const shown = this.autoOffPending?.minutes ?? readAutoOff(this._hass, this.ents);
       if (shown !== null && select.value !== String(shown)) select.value = String(shown);
     }
-    const dialog = this.renderRoot.querySelector("dialog");
-    if (dialog && !dialog.open) dialog.showModal();
   }
 
   override render() {
@@ -832,7 +547,7 @@ export class LocalBoilerCard extends LitElement {
     const control = html`${this.renderWheel(status)}
       ${this.renderPresets(status)}
       ${this.renderReadings(status)}
-      ${config.show_programs === false ? nothing : this.renderPrograms()}`;
+      ${config.show_programs === false ? nothing : this.programs.renderList()}`;
     return html`<ha-card>
       <div class="header">
         <h2 class="title">${title}</h2>
@@ -856,7 +571,7 @@ export class LocalBoilerCard extends LitElement {
             <div id="panel" role="tabpanel" aria-labelledby="tab-${tab}">${tab === "control" ? control : this.renderHistory()}</div>`
         : control}
       ${this.toasts.render()}
-      ${this._sheet ? this.renderSheet(this._sheet) : nothing}
+      ${this.programs.renderSheet()}
     </ha-card>`;
   }
 
@@ -978,93 +693,6 @@ export class LocalBoilerCard extends LitElement {
           </label>`
         : nothing}
     </div>`;
-  }
-
-  private renderPrograms(): TemplateResult {
-    const hass = this._hass!;
-    const ids = this.programIds;
-    const admin = this.admin;
-    const auto = hass.states[this.automation];
-    let banner: TemplateResult | typeof nothing = nothing;
-    if (ids.length > 0 && auto?.state !== "on") {
-      banner = html`<div class="banner" role="note">
-        <span>${!auto
-          ? "Programs won't run: the automation that starts them is missing."
-          : "Programs are paused: the automation that runs them is off."}</span>
-        ${auto ? html`<button @click=${() => this.moreInfo(this.automation)}>Open</button>` : nothing}
-      </div>`;
-    }
-    // Runs by start time, then programs shown read-only. A one-time run that has finished isn't
-    // shown: it's being removed (and a program with nothing else in it goes with it).
-    const now = this.now();
-    const sorted: { key: string; item: TemplateResult }[] = [];
-    for (const id of ids) {
-      const found = admin ? this.rowsOf(id) : null;
-      if (found && found.rows.length > 0) {
-        found.rows.forEach((row, i) => {
-          if (row.date && onceIsOver(row, now)) return;
-          sorted.push({ key: `0|${row.start}`, item: this.renderProgramRow(id, found.config, row, i) });
-        });
-      } else sorted.push({ key: "1", item: this.renderReadOnlyProgram(id) });
-    }
-    // Array sort is stable: equal keys keep the program-name order.
-    const items = sorted.sort((a, b) => a.key.localeCompare(b.key)).map((s) => s.item);
-    return html`<section class="section" aria-labelledby="programs-title">
-      <div class="section-head">
-        <h3 class="section-title" id="programs-title">Programs</h3>
-        ${admin ? html`<button class="pill" @click=${() => this.openSheet(null, null)}>Add</button>` : nothing}
-      </div>
-      ${banner}
-      ${items.length > 0 ? html`<ul class="programs">${items}</ul>` : html`<div class="empty">No programs yet.</div>`}
-    </section>`;
-  }
-
-  private hiddenWarning(id: string) {
-    return this._hass!.entities[id]?.hidden ? html`<span class="warn">Hidden in Home Assistant, so it won't run</span>` : nothing;
-  }
-
-  private renderProgramRow(id: string, config: ScheduleConfig, row: ProgramRow, index: number): TemplateResult {
-    const name = displayName(config.name);
-    const on = row.enabled;
-    const days = row.date ? `Once · ${dateLabel(row.date, this.now())}` : daysLabel(row.days);
-    const meta = `${row.minutes} min · ${name}`;
-    return html`<li class="program ${on ? "" : "disabled"}" data-program=${id}>
-      <button class="program-open" @click=${() => this.openSheet(id, index)}>
-        <span class="time">${row.start}</span>
-        <span class="what">
-          <span class="days">${days}</span>
-          <span class="meta">${meta}</span>
-          ${this.hiddenWarning(id)}
-        </span>
-        <span class="sr">, ${on ? "on" : "off"}. Edit</span>
-      </button>
-      <button
-        class="switch"
-        role="switch"
-        aria-checked=${on ? "true" : "false"}
-        aria-label="${name}, ${days} ${row.start}"
-        @click=${() => void this.toggleRow(id, index)}
-      ></button>
-    </li>`;
-  }
-
-  private renderReadOnlyProgram(id: string): TemplateResult {
-    const hass = this._hass!;
-    const s = hass.states[id];
-    const name = displayName(scheduleName(hass, id));
-    const next = typeof s?.attributes["next_event"] === "string" ? Date.parse(s.attributes["next_event"]) : NaN;
-    let meta = "No upcoming runs";
-    if (s?.state === "on") meta = "Running now";
-    else if (!isAvailable(s)) meta = "Not responding";
-    else if (!Number.isNaN(next)) {
-      const day = new Intl.DateTimeFormat("en-GB", { weekday: "short", timeZone: hass.config?.time_zone }).format(next);
-      meta = `Next run ${day} ${this.time(next)}`;
-    }
-    return html`<li class="program" data-program=${id}>
-      <div class="program-open">
-        <span class="what"><span class="days">${name}</span><span class="meta">${meta}</span>${this.hiddenWarning(id)}</span>
-      </div>
-    </li>`;
   }
 
   // ------------------------------------------------------------------ history
@@ -1212,104 +840,6 @@ export class LocalBoilerCard extends LitElement {
     </li>`;
   }
 
-  private renderSheet(sheet: Sheet): TemplateResult {
-    const { draft } = sheet;
-    const isNew = sheet.entityId === null;
-    const editingRun = sheet.row !== null;
-    // A new program left unnamed gets the next free default name; the field shows it greyed out.
-    const fallback = isNew ? defaultProgramName(draft.once, this.programNames(null)) : "";
-    const onBackdrop = (e: MouseEvent) => {
-      const d = e.currentTarget as HTMLDialogElement;
-      const r = d.getBoundingClientRect();
-      const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
-      if (e.target === d && !inside) d.close();
-    };
-    return html`<dialog class="sheet" aria-labelledby="sheet-title" @close=${this.closeSheet} @click=${onBackdrop}>
-      <h3 id="sheet-title" tabindex="-1" autofocus>${isNew ? "New program" : editingRun ? "Edit program" : "Add a run"}</h3>
-      <label class="field">
-        <span>Name</span>
-        <input
-          type="text"
-          name="name"
-          autocomplete="off"
-          maxlength="40"
-          placeholder=${fallback}
-          aria-describedby=${isNew ? "name-hint" : nothing}
-          .value=${draft.name}
-          @input=${(e: Event) => this.editDraft({ name: (e.target as HTMLInputElement).value })}
-        />
-      </label>
-      ${isNew ? html`<p class="hint" id="name-hint">Leave empty to use “${fallback}”.</p>` : nothing}
-      <fieldset class="field">
-        <legend>Repeat</legend>
-        <div class="repeat-pick">
-          <button class="seg" type="button" name="weekly" aria-pressed=${draft.once ? "false" : "true"} @click=${() => this.setOnce(false)}>Weekly</button>
-          <button class="seg" type="button" name="once" aria-pressed=${draft.once ? "true" : "false"} @click=${() => this.setOnce(true)}>Once</button>
-        </div>
-      </fieldset>
-      ${draft.once
-        ? html`<label class="field">
-            <span>Date</span>
-            <input
-              type="date"
-              name="date"
-              min=${this.now().date}
-              .value=${draft.date}
-              @input=${(e: Event) => this.editDraft({ date: (e.target as HTMLInputElement).value })}
-            />
-          </label>`
-        : html`<fieldset class="field">
-            <legend>Days</legend>
-            <div class="days-pick">
-              ${WEEK_FROM_SUNDAY.map(
-                (d) => html`<button
-                  class="day"
-                  type="button"
-                  aria-pressed=${draft.days.includes(d) ? "true" : "false"}
-                  @click=${() => this.toggleDay(d)}
-                >${DAY_SHORT[d]}</button>`,
-              )}
-            </div>
-          </fieldset>`}
-      <label class="field">
-        <span>Start</span>
-        <input
-          type="time"
-          name="start"
-          step="60"
-          .value=${draft.start}
-          @input=${(e: Event) => this.editDraft({ start: (e.target as HTMLInputElement).value })}
-        />
-      </label>
-      <label class="field">
-        <span>Length</span>
-        <select name="length" @change=${(e: Event) => this.editDraft({ minutes: Number((e.target as HTMLSelectElement).value) })}>
-          ${lengthChoices(draft.minutes).map((m) => html`<option value=${m} ?selected=${m === draft.minutes}>${m} min</option>`)}
-        </select>
-      </label>
-      <div class="row-toggle">
-        <span id="sheet-enabled">On</span>
-        <button
-          class="switch"
-          type="button"
-          role="switch"
-          aria-labelledby="sheet-enabled"
-          aria-checked=${draft.enabled ? "true" : "false"}
-          @click=${() => this.editDraft({ enabled: !draft.enabled })}
-        ></button>
-      </div>
-      ${sheet.errors.length > 0 ? html`<div role="alert"><ul class="errors">${sheet.errors.map((e) => html`<li>${e}</li>`)}</ul></div>` : nothing}
-      <div class="actions">
-        ${editingRun
-          ? html`<button class="btn danger grow ${sheet.confirmDelete ? "confirm" : ""}" type="button" ?disabled=${sheet.busy} @click=${() => void this.deleteRun()}>
-              ${sheet.confirmDelete ? "Tap again to delete" : "Delete"}
-            </button>`
-          : nothing}
-        <button class="btn" type="button" @click=${() => this.closeSheet()}>Cancel</button>
-        <button class="btn primary" type="button" ?disabled=${sheet.busy} @click=${() => void this.save()}>${sheet.busy ? "Saving…" : "Save"}</button>
-      </div>
-    </dialog>`;
-  }
 }
 
 defineOnce("switcher-boiler-card", LocalBoilerCard);

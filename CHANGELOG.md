@@ -3,6 +3,14 @@
 All notable changes, newest first, in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.10.2] - 2026-12-24
+
+### Fixed
+- Switching several program runs on or off in quick succession no longer undoes one of them.
+- Blueprint: a program no longer starts the boiler twice, with a false "didn't start" alert, when
+  the Switcher reports its shutdown time slowly after a start from off. Re-import the blueprint
+  (Settings → Automations & scenes → Blueprints → ⋮ → Re-import) to get this fix.
+
 ## [0.10.1] - 2026-12-23
 
 First public version.

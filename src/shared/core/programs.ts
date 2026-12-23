@@ -2,17 +2,49 @@ import { hhmmToMinutes, minutesToTime } from "./time";
 import { domainOf, type HassLike } from "./types";
 
 /**
- * Boiler programs are Home Assistant schedule helpers. Each block is one run; its `data`
- * carries `enabled`, and for a one-time run `date` ("YYYY-MM-DD", the local date of that
- * block). The automation runs a dated block only on its date, so a one-time run never
- * repeats even though the schedule itself is weekly. The card shows rows: days (or the
- * date) + start time + length.
+ * Programs are Home Assistant schedule helpers carrying a device's program label. Each block is
+ * one run; its `data` carries `enabled`, for a one-time run `date` ("YYYY-MM-DD", the local
+ * date of that block), and any settings of the device's own (rooms, mode, temperature…). The
+ * device's automation runs a dated block only on its date, so a one-time run never repeats
+ * even though the schedule itself is weekly. A card shows rows: days (or the date) + start
+ * time + length (+ settings).
  */
 export const WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] as const;
 export type Weekday = (typeof WEEKDAYS)[number];
 
-export const MAX_PROGRAM_MINUTES = 150;
 const DAY = 24 * 60;
+
+/** What differs between one device's programs and another's. */
+export interface ProgramKind {
+  /** The label that marks the schedule helpers as this device's programs. */
+  label: string;
+  /** The label's name, when a card has to create it. */
+  labelName: string;
+  /** Schedules are named "<prefix>Morning"; cards show "Morning". */
+  prefix: string;
+  /** The icon of the schedules (and the label) a card creates. */
+  icon: string;
+  /** The longest run, in minutes (at most a day). */
+  maxMinutes: number;
+  /** The step of the length list, in minutes. */
+  lengthStep: number;
+  /** A new run's length, in minutes. */
+  defaultMinutes: number;
+}
+
+/** A Switcher boiler: each run turns the boiler on for the length of its block. */
+export const BOILER_PROGRAMS: ProgramKind = {
+  label: "boiler_program",
+  labelName: "Boiler program",
+  prefix: "Boiler · ",
+  icon: "mdi:water-boiler",
+  maxMinutes: 150,
+  lengthStep: 5,
+  defaultMinutes: 60,
+};
+
+/** The boiler's longest run (its automation limits a run to the same). */
+export const MAX_PROGRAM_MINUTES = BOILER_PROGRAMS.maxMinutes;
 
 export interface ScheduleBlock {
   from: string;
@@ -30,6 +62,31 @@ export interface ProgramRow {
   enabled: boolean;
   /** Set for a one-time run: its local date, "YYYY-MM-DD". `days` is then that date's weekday. */
   date?: string;
+  /** The device's own settings for this run, kept in the block's data. Left out when there are none. */
+  settings?: ProgramSettings;
+}
+
+export type ProgramSettings = Record<string, unknown>;
+
+/** Block data keys that belong to the program itself, never to a device's settings. */
+const OWN_KEYS = new Set(["enabled", "date"]);
+
+/** A block's settings: its data less `enabled` and `date`; undefined when nothing is left. */
+export function settingsOf(data: Record<string, unknown> | undefined): ProgramSettings | undefined {
+  if (!data) return undefined;
+  const entries = Object.entries(data).filter(([k]) => !OWN_KEYS.has(k));
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** The same text for equal settings whatever their key order, to compare and group runs. */
+export function settingsKey(settings: ProgramSettings | undefined): string {
+  const sort = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(sort)
+      : v && typeof v === "object"
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])]))
+        : v;
+  return settings ? JSON.stringify(sort(settings)) : "";
 }
 
 export type ValidationError =
@@ -110,6 +167,40 @@ export function onceIsOver(row: Pick<ProgramRow, "date" | "start" | "minutes">, 
   return endDate < now.date || (endDate === now.date && end % DAY <= now.minutes);
 }
 
+/** The moment a local date and time (minutes since midnight) happens in `timeZone`. */
+export function localToMs(date: string, minutes: number, timeZone?: string): number {
+  const asUtc = Date.parse(`${date}T00:00:00Z`) + minutes * 60_000;
+  // The zone's offset at a moment: its local clock read as UTC, less the moment itself.
+  const offset = (ms: number) => {
+    const p = localNow(ms, timeZone);
+    return Date.parse(`${p.date}T00:00:00Z`) + p.minutes * 60_000 - (ms - (ms % 60_000));
+  };
+  const first = asUtc - offset(asUtc);
+  // Once more with the offset at that moment, for a day the clocks change.
+  return asUtc - offset(first);
+}
+
+/**
+ * When the next run that will really start begins: switched-on runs only, a weekly one on its
+ * days, a one-time one on its date. Null when none is ahead (within the coming week).
+ */
+export function nextRunAt(rows: readonly ProgramRow[], nowMs: number, timeZone?: string): number | null {
+  const now = localNow(nowMs, timeZone);
+  let best: number | null = null;
+  for (const row of rows) {
+    const start = hhmmToMinutes(row.start);
+    if (!row.enabled || start === null) continue;
+    const dates = row.date ? [row.date] : Array.from({ length: 8 }, (_, i) => addDays(now.date, i)).filter((d) => row.days.includes(weekdayOf(d)));
+    for (const date of dates) {
+      if (date < now.date || (date === now.date && start <= now.minutes)) continue;
+      const at = localToMs(date, start, timeZone);
+      if (best === null || at < best) best = at;
+      break;
+    }
+  }
+  return best;
+}
+
 /** "Today", "Tomorrow", or "Fri 19 Dec". */
 export function dateLabel(date: string, now: LocalNow): string {
   if (date === now.date) return "Today";
@@ -125,11 +216,12 @@ interface Run {
   minutes: number;
   enabled: boolean;
   date?: string;
+  settings?: ProgramSettings;
 }
 
 /** Blocks → runs, joining a block that ends at midnight with the next day's block from 00:00. */
 export function blocksToRuns(config: Partial<Record<Weekday, ScheduleBlock[]>>): Run[] {
-  type B = { day: Weekday; from: number; to: number; enabled: boolean; date?: string; used: boolean };
+  type B = { day: Weekday; from: number; to: number; enabled: boolean; date?: string; settings?: ProgramSettings; key: string; used: boolean };
   const blocks: B[] = [];
   for (const day of WEEKDAYS) {
     for (const b of config[day] ?? []) {
@@ -139,9 +231,14 @@ export function blocksToRuns(config: Partial<Record<Weekday, ScheduleBlock[]>>):
       if (to === 0) to = DAY;
       if (to <= from) continue;
       const date = b.data?.["date"];
-      blocks.push({ day, from, to, enabled: b.data?.["enabled"] !== false, ...(isDate(date) ? { date } : {}), used: false });
+      const settings = settingsOf(b.data);
+      blocks.push({
+        day, from, to, enabled: b.data?.["enabled"] !== false, ...(isDate(date) ? { date } : {}), ...(settings ? { settings } : {}),
+        key: settingsKey(settings), used: false,
+      });
     }
   }
+  const extra = (b: B) => ({ ...(b.date ? { date: b.date } : {}), ...(b.settings ? { settings: b.settings } : {}) });
   const runs: Run[] = [];
   // First the runs that cross midnight (a block to 24:00 plus the next day's block from 00:00),
   // so a Sunday-night run isn't split by Monday being listed first.
@@ -150,30 +247,34 @@ export function blocksToRuns(config: Partial<Record<Weekday, ScheduleBlock[]>>):
     // A one-time run past midnight continues on the next date.
     const contDate = b.date ? addDays(b.date, 1) : undefined;
     const cont = blocks.find(
-      (n) => !n.used && n !== b && n.day === nextDay(b.day) && n.from === 0 && n.to < DAY && n.enabled === b.enabled && n.date === contDate,
+      (n) =>
+        !n.used && n !== b && n.day === nextDay(b.day) && n.from === 0 && n.to < DAY && n.enabled === b.enabled && n.date === contDate && n.key === b.key,
     );
     if (!cont) continue;
     b.used = true;
     cont.used = true;
-    runs.push({ day: b.day, start: b.from, minutes: b.to - b.from + cont.to, enabled: b.enabled, ...(b.date ? { date: b.date } : {}) });
+    runs.push({ day: b.day, start: b.from, minutes: b.to - b.from + cont.to, enabled: b.enabled, ...extra(b) });
   }
   for (const b of blocks) {
     if (b.used) continue;
     b.used = true;
-    runs.push({ day: b.day, start: b.from, minutes: b.to - b.from, enabled: b.enabled, ...(b.date ? { date: b.date } : {}) });
+    runs.push({ day: b.day, start: b.from, minutes: b.to - b.from, enabled: b.enabled, ...extra(b) });
   }
   return runs;
 }
 
 /**
- * Runs → rows, merging weekly runs with the same start, length and switch into one row of days.
- * One-time runs stay rows of their own.
+ * Runs → rows, merging weekly runs with the same start, length, switch and settings into one
+ * row of days. One-time runs stay rows of their own.
  */
 export function blocksToRows(config: Partial<Record<Weekday, ScheduleBlock[]>>): ProgramRow[] {
   const rows = new Map<string, ProgramRow>();
   for (const r of blocksToRuns(config)) {
-    const key = `${r.start}|${r.minutes}|${r.enabled}|${r.date ?? ""}`;
-    const row = rows.get(key) ?? { days: [], start: hhmm(r.start), minutes: r.minutes, enabled: r.enabled, ...(r.date ? { date: r.date } : {}) };
+    const key = `${r.start}|${r.minutes}|${r.enabled}|${r.date ?? ""}|${settingsKey(r.settings)}`;
+    const row = rows.get(key) ?? {
+      days: [], start: hhmm(r.start), minutes: r.minutes, enabled: r.enabled,
+      ...(r.date ? { date: r.date } : {}), ...(r.settings ? { settings: r.settings } : {}),
+    };
     if (!row.days.includes(r.day)) row.days.push(r.day);
     rows.set(key, row);
   }
@@ -189,7 +290,8 @@ export function blocksToRows(config: Partial<Record<Weekday, ScheduleBlock[]>>):
   );
 }
 
-export function validateRows(rows: ProgramRow[]): ValidationError[] {
+/** `maxMinutes`: the kind's longest run (default: the boiler's). */
+export function validateRows(rows: ProgramRow[], maxMinutes: number = MAX_PROGRAM_MINUTES): ValidationError[] {
   const errors: ValidationError[] = [];
   rows.forEach((row, i) => {
     if (row.date !== undefined && (!isDate(row.date) || row.days.length !== 1 || row.days[0] !== weekdayOf(row.date))) {
@@ -197,7 +299,7 @@ export function validateRows(rows: ProgramRow[]): ValidationError[] {
     } else if (row.days.length === 0) errors.push({ code: "no-days", row: i });
     const start = hhmmToMinutes(row.start);
     if (start === null || start >= DAY) errors.push({ code: "bad-time", row: i });
-    if (!Number.isInteger(row.minutes) || row.minutes < 1 || row.minutes > MAX_PROGRAM_MINUTES) errors.push({ code: "length", row: i });
+    if (!Number.isInteger(row.minutes) || row.minutes < 1 || row.minutes > Math.min(maxMinutes, DAY)) errors.push({ code: "length", row: i });
   });
   if (errors.length > 0) return errors;
   const perDay = rowsToBlocks(rows);
@@ -222,9 +324,11 @@ export function rowsToBlocks(rows: ProgramRow[]): Record<Weekday, ScheduleBlock[
     const start = hhmmToMinutes(row.start);
     if (start === null) continue;
     const end = start + row.minutes;
-    const data = row.date ? { enabled: row.enabled, date: row.date } : { enabled: row.enabled };
+    // Settings first, so a stray `enabled` or `date` among them can't override the run's own.
+    const settings = settingsOf(row.settings) ?? {};
+    const data = row.date ? { ...settings, enabled: row.enabled, date: row.date } : { ...settings, enabled: row.enabled };
     // Past midnight, a one-time run's second block is dated the next day, the day it runs.
-    const contData = row.date ? { enabled: row.enabled, date: addDays(row.date, 1) } : data;
+    const contData = row.date ? { ...settings, enabled: row.enabled, date: addDays(row.date, 1) } : data;
     for (const day of row.days) {
       if (end <= DAY) {
         out[day].push({ from: minutesToTime(start), to: minutesToTime(end), data });
@@ -282,10 +386,12 @@ export function nameTaken(name: string, taken: Iterable<string>): boolean {
 /**
  * A readable name from a program's entity ID, for a program that's gone (History still lists
  * its runs): "schedule.boiler_one_time_program_2" → "One-time program (2)",
- * "schedule.boiler_new_program" → "New program".
+ * "schedule.boiler_new_program" → "New program". The kind's prefix ("Boiler · " → "boiler_") is dropped.
  */
-export function nameFromEntityId(entityId: string): string {
-  const slug = entityId.slice(entityId.indexOf(".") + 1).replace(/^boiler_/, "");
+export function nameFromEntityId(entityId: string, kind: ProgramKind = BOILER_PROGRAMS): string {
+  const prefixSlug = slugOf(kind.prefix);
+  const objectId = entityId.slice(entityId.indexOf(".") + 1);
+  const slug = prefixSlug && objectId.startsWith(`${prefixSlug}_`) ? objectId.slice(prefixSlug.length + 1) : objectId;
   for (const base of Object.values(DEFAULT_PROGRAM_NAMES)) {
     const m = new RegExp(`^${base.toLowerCase().replace(/[^a-z0-9]+/g, "_")}(?:_(\\d+))?$`).exec(slug);
     if (m) return m[1] && m[1] !== "1" ? `${base} (${m[1]})` : base;
@@ -312,9 +418,15 @@ export function wouldShorten(currentShutdownIso: string | null | undefined, newE
   return !Number.isNaN(current) && current > newEndMs;
 }
 
-export const DEFAULT_PROGRAM_LABEL = "boiler_program";
-/** Program schedules are named "Boiler · Early shower"; the card shows "Early shower". */
-export const PROGRAM_PREFIX = "Boiler · ";
+/** Lower case, with every run of other characters as one "_" (as Home Assistant makes object IDs). */
+function slugOf(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+}
+
+/** The boiler's program label. */
+export const DEFAULT_PROGRAM_LABEL = BOILER_PROGRAMS.label;
+/** Boiler program schedules are named "Boiler · Early shower"; the card shows "Early shower". */
+export const PROGRAM_PREFIX = BOILER_PROGRAMS.prefix;
 
 /** Schedule helpers carrying the program label, ordered by name. Hidden ones are included (and flagged). */
 export function programEntities(hass: Pick<HassLike, "entities" | "states">, label: string): string[] {
@@ -329,8 +441,9 @@ export function scheduleName(hass: Pick<HassLike, "entities" | "states">, entity
   return hass.entities[entityId]?.name ?? (typeof fromState === "string" ? fromState : entityId.slice(entityId.indexOf(".") + 1));
 }
 
-export function displayName(name: string): string {
-  return name.startsWith(PROGRAM_PREFIX) ? name.slice(PROGRAM_PREFIX.length) || name : name;
+/** A program's name without the kind's prefix: "Boiler · Early shower" → "Early shower". */
+export function displayName(name: string, prefix: string = PROGRAM_PREFIX): string {
+  return prefix && name.startsWith(prefix) ? name.slice(prefix.length) || name : name;
 }
 
 /** The stored schedule behind an entity: same id as the entity's object id, else the same name. */
@@ -343,21 +456,41 @@ export function configFor(
   return configs.find((c) => c.id === objectId) ?? configs.find((c) => c.name === scheduleName(hass, entityId));
 }
 
-/** Choices for a program's length: every 5 minutes up to 150, plus the current value. */
-export function lengthChoices(current: number | null): number[] {
+/**
+ * Choices for a program's length: every step up to the kind's longest run, plus the current
+ * value (boiler: every 5 minutes up to 150).
+ */
+export function lengthChoices(current: number | null, kind: Pick<ProgramKind, "maxMinutes" | "lengthStep"> = BOILER_PROGRAMS): number[] {
+  const max = Math.min(kind.maxMinutes, DAY);
   const list: number[] = [];
-  for (let m = 5; m <= MAX_PROGRAM_MINUTES; m += 5) list.push(m);
-  if (current !== null && Number.isInteger(current) && current >= 1 && current <= MAX_PROGRAM_MINUTES && !list.includes(current)) list.push(current);
+  for (let m = kind.lengthStep; m <= max; m += kind.lengthStep) list.push(m);
+  if (current !== null && Number.isInteger(current) && current >= 1 && current <= max && !list.includes(current)) list.push(current);
   return list.sort((a, b) => a - b);
 }
 
-export const VALIDATION_TEXT: Record<ValidationError["code"], string> = {
-  "no-days": "Pick at least one day.",
-  "bad-time": "Enter a start time.",
-  length: `The length must be 1 to ${MAX_PROGRAM_MINUTES} minutes.`,
-  "bad-date": "Pick a date.",
-  overlap: "This overlaps another run of the same program.",
-};
+/** "1 to 150 minutes", "1 minute to 3 hours", "1 minute to 2 h 30 min": the allowed lengths, in a message. */
+function lengthRange(minutes: number): string {
+  if (minutes <= 180) return `1 to ${minutes} minutes`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return `1 minute to ${m === 0 ? `${h} hours` : `${h} h ${m} min`}`;
+}
+
+/** What to tell the user about a validation error, for a kind whose longest run is `maxMinutes`. */
+export function validationText(code: ValidationError["code"], maxMinutes: number = MAX_PROGRAM_MINUTES): string {
+  switch (code) {
+    case "no-days":
+      return "Pick at least one day.";
+    case "bad-time":
+      return "Enter a start time.";
+    case "length":
+      return `The length must be ${lengthRange(Math.min(maxMinutes, DAY))}.`;
+    case "bad-date":
+      return "Pick a date.";
+    case "overlap":
+      return "This overlaps another run of the same program.";
+  }
+}
 
 /** Sunday-first order, as the Switcher app shows the week. */
 export const WEEK_FROM_SUNDAY: readonly Weekday[] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
