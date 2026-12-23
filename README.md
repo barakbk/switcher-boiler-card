@@ -3,6 +3,8 @@
 A Home Assistant dashboard card for a [Switcher](https://www.home-assistant.io/integrations/switcher_kis/)
 water heater (boiler). Everything runs locally through Home Assistant: no cloud, no extra network calls.
 
+<img src="images/card.png" alt="The card: a timer wheel showing 34:59 left, quick timers, power and auto-off readings, and two weekly programs" width="380">
+
 - **Timer wheel**: drag to set how long the boiler runs. One round is 60 minutes; keep going for up
   to 150 (the Switcher's longest timer). The centre button starts or stops it.
 - **Quick timers**: one tap for 15, 30, 45 or 60 minutes (configurable).
@@ -47,9 +49,11 @@ entity: switch.water_heater
 Programs are [schedule helpers](https://www.home-assistant.io/integrations/schedule/) with the label
 `boiler_program`. The card creates them (and the label) for you. To make them run:
 
-1. Import the blueprint:
-   [`blueprints/automation/switcher_programs.yaml`](blueprints/automation/switcher_programs.yaml)
-   (Settings → Automations & scenes → Blueprints → **Import blueprint**, and paste the file's URL).
+1. Add the blueprint
+   [`blueprints/automation/switcher_programs.yaml`](blueprints/automation/switcher_programs.yaml):
+   Settings → Automations & scenes → Blueprints → **Import blueprint**, and paste the file's URL.
+   (If the repository isn't public, copy the file to `config/blueprints/automation/switcher/` with
+   the File editor or Samba add-on instead, then reload automations.)
 2. Create an automation from it, pick your boiler, and name it **Boiler run programs**. The card
    checks that automation (`automation.boiler_run_programs`) and warns you if it is missing or off.
    With another name, set `automation:` in the card.
@@ -60,6 +64,9 @@ on a program whose start it missed.
 
 Creating, editing and deleting programs needs an admin user (Home Assistant's schedule API is
 admin-only). Other users see the programs and can use the timer.
+
+A one-time run is removed once it has finished (the whole schedule helper, if nothing else is in
+it), when an admin has the card open. Only schedules with the program label are touched.
 
 ## Options
 
