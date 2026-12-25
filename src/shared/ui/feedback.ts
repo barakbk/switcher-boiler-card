@@ -16,6 +16,11 @@ export const failed = (what: string, err: unknown): string => {
   return why ? `${what}: ${why}` : what;
 };
 
+/** Home Assistant's own event for vibration in its phone apps; browsers ignore it. */
+export function haptic(kind: "selection" | "light" | "heavy" | "success" | "failure"): void {
+  window.dispatchEvent(new CustomEvent("haptic", { detail: kind }));
+}
+
 export const TOAST_MS = 4000;
 
 /**

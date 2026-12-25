@@ -43,6 +43,20 @@ export const BOILER_PROGRAMS: ProgramKind = {
   defaultMinutes: 60,
 };
 
+/**
+ * A robot vacuum: each run starts a cleaning at the block's start. The block's length means
+ * nothing to the vacuum (it cleans until done), so every run is a short fixed block.
+ */
+export const VACUUM_PROGRAMS: ProgramKind = {
+  label: "vacuum_program",
+  labelName: "Vacuum program",
+  prefix: "Vacuum · ",
+  icon: "mdi:robot-vacuum",
+  maxMinutes: 15,
+  lengthStep: 15,
+  defaultMinutes: 15,
+};
+
 /** The boiler's longest run (its automation limits a run to the same). */
 export const MAX_PROGRAM_MINUTES = BOILER_PROGRAMS.maxMinutes;
 
@@ -66,7 +80,8 @@ export interface ProgramRow {
   settings?: ProgramSettings;
 }
 
-export type ProgramSettings = Record<string, unknown>;
+/** Home Assistant refuses anything but plain values in a block's data: a list is kept as text ("3,12"). */
+export type ProgramSettings = Record<string, string | number | boolean>;
 
 /** Block data keys that belong to the program itself, never to a device's settings. */
 const OWN_KEYS = new Set(["enabled", "date"]);
@@ -75,18 +90,12 @@ const OWN_KEYS = new Set(["enabled", "date"]);
 export function settingsOf(data: Record<string, unknown> | undefined): ProgramSettings | undefined {
   if (!data) return undefined;
   const entries = Object.entries(data).filter(([k]) => !OWN_KEYS.has(k));
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  return entries.length > 0 ? (Object.fromEntries(entries) as ProgramSettings) : undefined;
 }
 
 /** The same text for equal settings whatever their key order, to compare and group runs. */
 export function settingsKey(settings: ProgramSettings | undefined): string {
-  const sort = (v: unknown): unknown =>
-    Array.isArray(v)
-      ? v.map(sort)
-      : v && typeof v === "object"
-        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])]))
-        : v;
-  return settings ? JSON.stringify(sort(settings)) : "";
+  return settings ? JSON.stringify(Object.entries(settings).sort(([a], [b]) => a.localeCompare(b))) : "";
 }
 
 export type ValidationError =
@@ -157,14 +166,26 @@ export function onceStartPassed(row: Pick<ProgramRow, "date" | "start">, now: Lo
   return row.date < now.date || (row.date === now.date && (start === null || start <= now.minutes));
 }
 
-/** A one-time run that has finished (or whose time went by): shown as off. */
-export function onceIsOver(row: Pick<ProgramRow, "date" | "start" | "minutes">, now: LocalNow): boolean {
-  if (!row.date) return false;
+/** Minutes since a one-time run's slot ended; negative while it's still to end, null for a weekly run. */
+export function sinceEnd(row: Pick<ProgramRow, "date" | "start" | "minutes">, now: LocalNow): number | null {
+  if (!row.date) return null;
   const start = hhmmToMinutes(row.start);
-  if (start === null) return true;
-  const end = start + row.minutes;
-  const endDate = addDays(row.date, Math.floor(end / DAY));
-  return endDate < now.date || (endDate === now.date && end % DAY <= now.minutes);
+  if (start === null) return Infinity;
+  return (Date.parse(now.date) - Date.parse(row.date)) / 60_000 + now.minutes - start - row.minutes;
+}
+
+/** A one-time run that has finished (or whose time went by). */
+export function onceIsOver(row: Pick<ProgramRow, "date" | "start" | "minutes">, now: LocalNow): boolean {
+  return (sinceEnd(row, now) ?? -1) >= 0;
+}
+
+/** Why a run didn't happen, from its program's logbook (the programs' automations write it), or null. */
+export function missedReason(entries: { message?: unknown }[]): string | null {
+  for (const e of [...entries].reverse()) {
+    const m = typeof e.message === "string" ? /^didn't run: (.+)$/.exec(e.message) : null;
+    if (m) return m[1]!;
+  }
+  return null;
 }
 
 /** The moment a local date and time (minutes since midnight) happens in `timeZone`. */

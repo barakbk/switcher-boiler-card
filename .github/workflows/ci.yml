@@ -28,6 +28,8 @@ jobs:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     steps:
+      # HACS asks for its validator's main branch (its last release is from 2022), and Dependabot
+      # can't bump a hash pinned to a branch: update this hash by hand from hacs/action's main.
       - uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa # main
         with:
           category: plugin

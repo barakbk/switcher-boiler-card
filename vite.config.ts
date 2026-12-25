@@ -24,7 +24,7 @@ const textSafe = {
 
 /**
  * Lit keeps css`` templates as written, indentation and comments included. Comments and runs of
- * whitespace can go, and the spaces around { } and ;. Quoted strings (content: "a  b") are kept
+ * whitespace can go, and the spaces around { } and ; and after : and ,. Quoted strings (content: "a  b") are kept
  * exactly, and a template with ${} parts is left alone: its pieces aren't whole CSS.
  */
 export function compactCss(code: string): string {
@@ -38,7 +38,8 @@ export function compactCss(code: string): string {
           : part
               .replace(/\/\*[\s\S]*?\*\//g, "")
               .replace(/\s+/g, " ")
-              .replace(/\s*([{};])\s*/g, "$1"),
+              .replace(/\s*([{};])\s*/g, "$1")
+              .replace(/([:,]) /g, "$1"),
       )
       .join("")
       .trim();
@@ -61,7 +62,7 @@ export default defineConfig(({ mode }) => {
     lib: {
       entry: entries[card]!,
       formats: ["es"],
-      fileName: () => "switcher-boiler-card.js",
+      fileName: () => "switcher-heater-card.js",
     },
     outDir: "dist",
     emptyOutDir: false,

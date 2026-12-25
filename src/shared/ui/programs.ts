@@ -1,13 +1,16 @@
 import { css, html, nothing, type ReactiveController, type ReactiveControllerHost, type TemplateResult } from "lit";
+import { dragToClose } from "./sheet";
 import {
   blocksToRows, configFor, dateLabel, daysLabel, defaultProgramName, displayName, isDate, lengthChoices, localNow, nameTaken,
-  nextOccurrence, onceIsOver, onceStartPassed, programEntities, rowsToBlocks, scheduleName, setRowEnabled, splitFinished,
-  startFromNow, validateRows, validationText, WEEK_FROM_SUNDAY, weekdayOf,
+  nextOccurrence, onceIsOver, onceStartPassed, programEntities, rowsToBlocks, scheduleName, setRowEnabled, sinceEnd,
+  localToMs, missedReason, splitFinished, startFromNow, validateRows, validationText, WEEK_FROM_SUNDAY, weekdayOf,
   type LocalNow, type ProgramKind, type ProgramRow, type ProgramSettings, type ScheduleConfig, type Weekday,
 } from "../core/programs";
-import { clockTime } from "../core/time";
+import { clockTime, hhmmToMinutes } from "../core/time";
 import { isAvailable, type HassLike } from "../core/types";
-import { errorText } from "./feedback";
+import { failed } from "./feedback";
+import { sheetHeadStyles } from "./shared-styles";
+import { renderStepper } from "./stepper";
 
 /**
  * A device's programs: the list (each run with its switch), and the sheet that adds, edits and
@@ -47,6 +50,8 @@ export interface ProgramsOptions {
   automation: string;
   /** The length field's name in the sheet. Default: "Length". */
   lengthLabel?: string;
+  /** Runs have no length the user picks (the vacuum's): the sheet leaves the field out. */
+  fixedLength?: boolean;
   fields?: ProgramFields;
 }
 
@@ -73,6 +78,12 @@ export interface ProgramSheet {
   busy: boolean;
 }
 
+/** How long the list keeps a one-time run that didn't happen (minutes). */
+const MISSED_FOR = 24 * 60;
+/** How long after a run's end the automation may still be noting why it didn't happen (minutes). */
+const NOTE_TAKES = 2;
+const runKey = (id: string, r: ProgramRow) => `${id}|${r.date}|${r.start}`;
+
 const DAY_SHORT: Record<Weekday, string> = {
   sunday: "Sun", monday: "Mon", tuesday: "Tue", wednesday: "Wed", thursday: "Thu", friday: "Fri", saturday: "Sat",
 };
@@ -93,6 +104,10 @@ export class ProgramsController implements ReactiveController {
   private chain: Promise<unknown> = Promise.resolve();
   /** Programs whose removal is under way or failed: not tried again until the programs are read again. */
   private removing = new Set<string>();
+  /** Why finished one-time runs didn't happen, by run; null: it ran, or nothing says it didn't. */
+  private missed = new Map<string, { reason: string | null; settled: boolean }>();
+  private asking = new Set<string>();
+  private again: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private host: ProgramsHost,
@@ -149,7 +164,7 @@ export class ProgramsController implements ReactiveController {
         this.configs = configs;
         this.host.requestUpdate();
       } catch (err) {
-        if (current()) this.host.toast(`Couldn't read the programs${errorText(err) ? `: ${errorText(err)}` : ""}`);
+        if (current()) this.host.toast(failed("Couldn't read the programs", err));
       }
     })();
     this.loading = run;
@@ -161,10 +176,17 @@ export class ProgramsController implements ReactiveController {
     return this.loading ?? Promise.resolve();
   }
 
+  hostDisconnected(): void {
+    if (this.again) clearTimeout(this.again);
+    this.again = null;
+    this.asking.clear();
+  }
+
   hostUpdated(): void {
     this.removeFinished();
     const dialog = this.host.renderRoot.querySelector<HTMLDialogElement>("dialog.sheet");
     if (dialog && !dialog.open) dialog.showModal();
+    if (dialog && this.sheet) dragToClose(dialog, () => this.close());
   }
 
   // ------------------------------------------------------------------ actions
@@ -225,7 +247,7 @@ export class ProgramsController implements ReactiveController {
         if (latest) await this.send(latest, latest.name, blocksToRows(latest));
       });
     } catch (err) {
-      this.host.toast(`Couldn't change the program${errorText(err) ? `: ${errorText(err)}` : ""}`);
+      this.host.toast(failed("Couldn't change the program", err));
       // Undo it on screen, unless the program has changed again since (the read below settles that).
       if (this.configs?.includes(shown)) this.configs = this.configs.map((c) => (c === shown ? before : c));
       this.host.requestUpdate();
@@ -233,7 +255,8 @@ export class ProgramsController implements ReactiveController {
     await this.load();
   }
 
-  open(entityId: string | null, row: number | null): void {
+  /** Opens a program to edit, or a new one; `settings` start a new one with the card's own choices (what to clean, say). */
+  open(entityId: string | null, row: number | null, settings?: ProgramSettings): void {
     let draft: Draft;
     const found = entityId ? this.rowsOf(entityId) : null;
     const existing = found && row !== null ? found.rows[row] : undefined;
@@ -251,7 +274,7 @@ export class ProgramsController implements ReactiveController {
       const { start, date } = startFromNow(now);
       draft = {
         name: found ? displayName(found.config.name, this.prefix) : "", once: false, days: [weekdayOf(date)], date,
-        start, minutes: this.options.kind.defaultMinutes, enabled: true, settings: this.options.fields?.initial(),
+        start, minutes: this.options.kind.defaultMinutes, enabled: true, settings: settings ?? this.options.fields?.initial(),
       };
     }
     this.setSheet({ entityId, row: existing ? row : null, draft, errors: [], confirmDelete: false, busy: false });
@@ -294,9 +317,10 @@ export class ProgramsController implements ReactiveController {
       this.setSheet({ ...sheet, errors: ["This program can't be edited here (it isn't stored in the Home Assistant interface)."] });
       return;
     }
-    const rows = found ? [...found.rows] : [];
-    if (sheet.row !== null) rows[sheet.row] = row;
-    else rows.push(row);
+    // Runs that are over go now: they'd only get in the way of new ones at the same time.
+    const now = this.now();
+    const rows = found ? found.rows.map((r, i) => (i === sheet.row ? row : r)).filter((r) => r === row || !(r.date && onceIsOver(r, now))) : [];
+    if (sheet.row === null) rows.push(row);
     const errors = new Set(validateRows(rows, kind.maxMinutes).map((e) => validationText(e.code, kind.maxMinutes)));
     if (draft.once && !once) errors.add(validationText("bad-date"));
     else if (once && !errors.has(validationText("bad-time")) && onceStartPassed(row, this.now())) {
@@ -323,7 +347,7 @@ export class ProgramsController implements ReactiveController {
       this.setSheet(null);
       await this.load();
     } catch (err) {
-      this.setSheet({ ...sheet, busy: false, errors: [`Couldn't save${errorText(err) ? `: ${errorText(err)}` : ""}`] });
+      this.setSheet({ ...sheet, busy: false, errors: [failed("Couldn't save", err)] });
     }
   }
 
@@ -360,6 +384,45 @@ export class ProgramsController implements ReactiveController {
   }
 
   /**
+   * What becomes of a one-time run whose time is over: it's removed, unless the program's logbook
+   * says why it didn't run; then it stays in the list for a day, with the reason.
+   */
+  private fate(id: string, row: ProgramRow, now: LocalNow): "remove" | "keep" | "ask" | "wait" {
+    const age = sinceEnd(row, now) ?? 0;
+    if (!row.enabled || age >= MISSED_FOR) return "remove";
+    const known = this.missed.get(runKey(id, row));
+    if (known?.reason) return "keep";
+    if (known?.settled) return "remove";
+    // The automation may only just be writing its note: a "no" counts once that has had its time.
+    return known && age < NOTE_TAKES ? "wait" : "ask";
+  }
+
+  private async ask(id: string, row: ProgramRow): Promise<void> {
+    const hass = this.host.hass!;
+    const key = runKey(id, row);
+    if (this.asking.has(key)) return;
+    this.asking.add(key);
+    const settled = sinceEnd(row, this.now())! >= NOTE_TAKES;
+    try {
+      const start = localToMs(row.date!, hhmmToMinutes(row.start) ?? 0, hass.config?.time_zone);
+      const entries = await hass.callWS<{ message?: string }[]>({
+        type: "logbook/get_events", start_time: new Date(start).toISOString(), end_time: new Date(this.host.clock()).toISOString(), entity_ids: [id],
+      });
+      this.missed.set(key, { reason: missedReason(entries), settled });
+    } catch {
+      return; // no logbook now: it stays in `asking`, and is asked again when the card is opened again
+    }
+    this.asking.delete(key);
+    if (!settled && this.host.isConnected) {
+      this.again ??= setTimeout(() => {
+        this.again = null;
+        this.host.requestUpdate();
+      }, (NOTE_TAKES + 0.1) * 60_000);
+    }
+    this.host.requestUpdate();
+  }
+
+  /**
    * One-time runs that have finished are removed: the run from its program, or the whole program
    * (the schedule helper) when nothing else is left in it. Admins only (the schedule API needs
    * admin rights), and never the program open in the sheet. Another dashboard may get there
@@ -373,8 +436,15 @@ export class ProgramsController implements ReactiveController {
       if (this.sheet?.entityId === id) continue;
       const found = this.rowsOf(id);
       if (!found || this.removing.has(found.config.id)) continue;
-      const { keep, finished } = splitFinished(found.rows, now);
+      const over = splitFinished(found.rows, now).finished;
+      const unknown = over.filter((r) => this.fate(id, r, now) === "ask");
+      if (unknown.length > 0) {
+        for (const r of unknown) void this.ask(id, r);
+        continue; // one write, once it's known what becomes of each
+      }
+      const finished = over.filter((r) => this.fate(id, r, now) === "remove");
       if (finished.length === 0) continue;
+      const keep = found.rows.filter((r) => !finished.includes(r));
       this.removing.add(found.config.id);
       const scheduleId = found.config.id;
       void (async () => {
@@ -389,8 +459,8 @@ export class ProgramsController implements ReactiveController {
         await this.load();
         const after = this.configs?.find((c) => c.id === scheduleId);
         // Already gone (another dashboard removed it) is fine; still there after an error is worth saying.
-        if (error && after && splitFinished(blocksToRows(after), this.now()).finished.length > 0) {
-          this.host.toast(`Couldn't remove the finished program ${displayName(found.config.name, this.prefix)}${errorText(error) ? `: ${errorText(error)}` : ""}`);
+        if (error && after && splitFinished(blocksToRows(after), this.now()).finished.some((r) => this.fate(id, r, this.now()) === "remove")) {
+          this.host.toast(failed(`Couldn't remove the finished program ${displayName(found.config.name, this.prefix)}`, error));
           return; // stays in `removing`: not tried again until the card is opened again
         }
         this.removing.delete(scheduleId);
@@ -417,7 +487,7 @@ export class ProgramsController implements ReactiveController {
       this.setSheet(null);
       await this.load();
     } catch (err) {
-      this.setSheet({ ...sheet, busy: false, confirmDelete: false, errors: [`Couldn't delete${errorText(err) ? `: ${errorText(err)}` : ""}`] });
+      this.setSheet({ ...sheet, busy: false, confirmDelete: false, errors: [failed("Couldn't delete", err)] });
     }
   }
 
@@ -439,18 +509,22 @@ export class ProgramsController implements ReactiveController {
         <span>${!auto
           ? "Programs won't run: the automation that starts them is missing."
           : "Programs are paused: the automation that runs them is off."}</span>
-        ${auto ? html`<button @click=${() => this.moreInfo(automation)}>Open</button>` : nothing}
+        ${auto ? html`<button class="pill" @click=${() => this.moreInfo(automation)}>Open</button>` : nothing}
       </div>`;
     }
     // A one-time run that has finished isn't shown: it's being removed (and a program with
-    // nothing else in it goes with it).
+    // nothing else in it goes with it). One that didn't happen shows why, for a day.
     const now = this.now();
     const sorted: { key: string; item: TemplateResult }[] = [];
     for (const id of ids) {
       const found = admin ? this.rowsOf(id) : null;
       if (found && found.rows.length > 0) {
         found.rows.forEach((row, i) => {
-          if (row.date && onceIsOver(row, now)) return;
+          if (row.date && onceIsOver(row, now)) {
+            const reason = this.missed.get(runKey(id, row))?.reason;
+            if (reason && this.fate(id, row, now) === "keep") sorted.push({ key: `0|${row.start}`, item: this.renderMissed(id, found.config, row, i, reason) });
+            return;
+          }
           sorted.push({ key: `0|${row.start}`, item: this.renderRow(id, found.config, row, i) });
         });
       } else sorted.push({ key: "1", item: this.renderReadOnly(id) });
@@ -471,11 +545,31 @@ export class ProgramsController implements ReactiveController {
     return this.host.hass!.entities[id]?.hidden ? html`<span class="warn">Hidden in Home Assistant, so it won't run</span>` : nothing;
   }
 
-  private renderRow(id: string, config: ScheduleConfig, row: ProgramRow, index: number): TemplateResult {
+  private what(config: ScheduleConfig, row: ProgramRow): { name: string; days: string; meta: string } {
     const name = displayName(config.name, this.prefix);
-    const on = row.enabled;
     const days = row.date ? `Once · ${dateLabel(row.date, this.now())}` : daysLabel(row.days);
-    const meta = `${this.options.fields?.meta?.(row) ?? `${row.minutes} min`} · ${name}`;
+    return { name, days, meta: `${this.options.fields?.meta?.(row) ?? `${row.minutes} min`} · ${name}` };
+  }
+
+  /** A one-time run that didn't happen: why, and a way to give it another time (nothing starts until it's saved). */
+  private renderMissed(id: string, config: ScheduleConfig, row: ProgramRow, index: number, reason: string): TemplateResult {
+    const { name, days, meta } = this.what(config, row);
+    return html`<li class="program disabled" data-program=${id}>
+      <div class="program-open">
+        <span class="time">${row.start}</span>
+        <span class="what">
+          <span class="days">${days}</span>
+          <span class="meta">${meta}</span>
+          <span class="warn">Didn't run: ${reason}</span>
+          <button class="pill" type="button" aria-label="Set a new time for ${name}" @click=${() => this.open(id, index)}>Set a new time</button>
+        </span>
+      </div>
+    </li>`;
+  }
+
+  private renderRow(id: string, config: ScheduleConfig, row: ProgramRow, index: number): TemplateResult {
+    const { name, days, meta } = this.what(config, row);
+    const on = row.enabled;
     return html`<li class="program ${on ? "" : "disabled"}" data-program=${id}>
       <button class="program-open" @click=${() => this.open(id, index)}>
         <span class="time">${row.start}</span>
@@ -531,8 +625,16 @@ export class ProgramsController implements ReactiveController {
       const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
       if (e.target === d && !inside) d.close();
     };
+    // "Pick at least one day" shows under Days, the other problems above the buttons (#33).
+    const dayError = validationText("no-days");
+    const daysWrong = !draft.once && sheet.errors.includes(dayError);
+    const errors = sheet.errors.filter((e) => !daysWrong || e !== dayError);
     return html`<dialog class="sheet" aria-labelledby="sheet-title" @close=${this.close} @click=${onBackdrop}>
-      <h3 id="sheet-title" tabindex="-1" autofocus>${isNew ? "New program" : editingRun ? "Edit program" : "Add a run"}</h3>
+      <div class="grabber"></div>
+      <div class="sheet-head">
+        <h3 id="sheet-title" tabindex="-1" autofocus>${isNew ? "New program" : editingRun ? "Edit program" : "Add a run"}</h3>
+        <button class="close" type="button" aria-label="Close" @click=${() => this.close()}>×</button>
+      </div>
       <label class="field">
         <span>Name</span>
         <input
@@ -565,7 +667,7 @@ export class ProgramsController implements ReactiveController {
               @input=${(e: Event) => this.edit({ date: (e.target as HTMLInputElement).value })}
             />
           </label>`
-        : html`<fieldset class="field">
+        : html`<fieldset class="field" aria-describedby=${daysWrong ? "days-error" : nothing}>
             <legend>Days</legend>
             <div class="days-pick">
               ${WEEK_FROM_SUNDAY.map(
@@ -577,6 +679,7 @@ export class ProgramsController implements ReactiveController {
                 >${DAY_SHORT[d]}</button>`,
               )}
             </div>
+            ${daysWrong ? html`<p class="field-error" id="days-error" role="alert">${dayError}</p>` : nothing}
           </fieldset>`}
       <label class="field">
         <span>Start</span>
@@ -588,12 +691,16 @@ export class ProgramsController implements ReactiveController {
           @input=${(e: Event) => this.edit({ start: (e.target as HTMLInputElement).value })}
         />
       </label>
-      <label class="field">
-        <span>${this.options.lengthLabel ?? "Length"}</span>
-        <select name="length" @change=${(e: Event) => this.edit({ minutes: Number((e.target as HTMLSelectElement).value) })}>
-          ${lengthChoices(draft.minutes, kind).map((m) => html`<option value=${m} ?selected=${m === draft.minutes}>${m} min</option>`)}
-        </select>
-      </label>
+      ${this.options.fixedLength ? nothing : html`<div class="field">
+        <span aria-hidden="true">${this.options.lengthLabel ?? "Length"}</span>
+        ${renderStepper({
+          label: this.options.lengthLabel ?? "Length",
+          value: draft.minutes,
+          values: lengthChoices(draft.minutes, kind),
+          format: (m) => `${m} min`,
+          onChange: (minutes) => this.edit({ minutes }),
+        })}
+      </div>`}
       ${fields ? fields.render(draft.settings, (settings) => this.edit({ settings })) : nothing}
       <div class="row-toggle">
         <span id="sheet-enabled">On</span>
@@ -606,10 +713,10 @@ export class ProgramsController implements ReactiveController {
           @click=${() => this.edit({ enabled: !draft.enabled })}
         ></button>
       </div>
-      ${sheet.errors.length > 0 ? html`<div role="alert"><ul class="errors">${sheet.errors.map((e) => html`<li>${e}</li>`)}</ul></div>` : nothing}
+      ${errors.length > 0 ? html`<div role="alert"><ul class="errors">${errors.map((e) => html`<li>${e}</li>`)}</ul></div>` : nothing}
       <div class="actions">
         ${editingRun
-          ? html`<button class="btn danger grow ${sheet.confirmDelete ? "confirm" : ""}" type="button" ?disabled=${sheet.busy} @click=${() => void this.deleteRun()}>
+          ? html`<button class="btn danger ${sheet.confirmDelete ? "confirm" : ""}" type="button" ?disabled=${sheet.busy} @click=${() => void this.deleteRun()}>
               ${sheet.confirmDelete ? "Tap again to delete" : "Delete"}
             </button>`
           : nothing}
@@ -620,16 +727,22 @@ export class ProgramsController implements ReactiveController {
   }
 }
 
-/** The list's and the sheet's look. List after sharedStyles, before the card's own rules. */
-export const programStyles = css`
+/** The list's and the sheet's look. List after sharedStyles, with stepperStyles, before the card's own rules. */
+export const programStyles = [
+  sheetHeadStyles,
+  css`
   :host {
     /* Error red mixed toward the text colour: readable on both light and dark cards. */
-    --lp-error: color-mix(in srgb, var(--error-color, #db4437) 70%, var(--lc-text));
   }
+  /* A grey panel, like the AC's Timers and the door's Automatic locking (#28). */
   .section {
-    margin-top: 16px;
-    padding-top: 10px;
-    border-top: 1px solid var(--lc-divider);
+    margin-top: 12px;
+    padding: 10px 14px 6px;
+    border-radius: 16px;
+    background: var(--lc-tile);
+  }
+  .section .pill {
+    background: var(--lc-surface);
   }
   .section-head {
     display: flex;
@@ -643,39 +756,20 @@ export const programStyles = css`
     font-weight: 600;
     margin: 0;
   }
-  .banner {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: color-mix(in srgb, #ffa000 18%, var(--lc-surface));
-    font-size: 14px;
-    margin-bottom: 8px;
-  }
-  .banner span {
-    flex: 1;
-  }
-  .banner button {
-    font-weight: 600;
-    text-decoration: underline;
-    min-height: 44px;
-  }
   .programs {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
     list-style: none;
     margin: 0;
     padding: 0;
   }
+  /* Rows in the panel, divided by lines like the other cards' rows. */
   .program {
     display: flex;
     align-items: center;
     gap: 8px;
-    border-radius: 12px;
-    background: var(--lc-tile);
-    padding: 4px 10px 4px 4px;
+    padding: 2px 0;
+  }
+  .program + .program {
+    border-top: 1px solid var(--lc-divider);
   }
   .program-open {
     flex: 1;
@@ -684,7 +778,7 @@ export const programStyles = css`
     align-items: center;
     gap: 12px;
     min-height: 52px;
-    padding: 4px 6px;
+    padding: 4px 0;
     text-align: left;
     border-radius: 10px;
   }
@@ -715,7 +809,11 @@ export const programStyles = css`
   }
   .program .warn {
     font-size: 13px;
-    color: var(--lp-error);
+    color: var(--lc-bad-text);
+  }
+  .program .what .pill {
+    align-self: flex-start;
+    margin: 6px 0 4px;
   }
   .program.disabled .time,
   .program.disabled .days {
@@ -729,9 +827,9 @@ export const programStyles = css`
     max-width: 100vw;
     max-height: 92vh;
     margin: auto auto 0;
-    padding: 16px 16px max(16px, env(safe-area-inset-bottom));
+    padding: 8px 16px max(16px, env(safe-area-inset-bottom));
     border: none;
-    border-radius: 20px 20px 0 0;
+    border-radius: 24px 24px 0 0;
     background: var(--lc-surface);
     color: var(--lc-text);
     overflow-y: auto;
@@ -740,8 +838,9 @@ export const programStyles = css`
     background: rgba(0, 0, 0, 0.45);
   }
   .sheet h3 {
-    margin: 0 0 12px;
-    font-size: 18px;
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
     /* Focused when the sheet opens (so the phone keyboard doesn't pop up), not a control. */
     outline: none;
   }
@@ -768,8 +867,7 @@ export const programStyles = css`
     padding: 0;
     margin: 0 0 14px;
   }
-  .field input,
-  .field select {
+  .field input {
     min-height: 44px;
     box-sizing: border-box;
     border-radius: 10px;
@@ -783,10 +881,14 @@ export const programStyles = css`
     grid-template-columns: repeat(7, 1fr);
     gap: 6px;
   }
+  /* Weekly or once switches what the form shows, so it looks like the tabs (#23). */
   .repeat-pick {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 6px;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 12px;
+    background: var(--lc-tile);
   }
   /* iOS draws date inputs centred and shrink-wrapped; keep them like the other fields. */
   .field input[type="date"] {
@@ -803,11 +905,26 @@ export const programStyles = css`
     font-size: 14px;
     font-weight: 500;
   }
-  .day[aria-pressed="true"],
-  .seg[aria-pressed="true"] {
+  .day[aria-pressed="true"] {
     background: var(--lc-text);
     border-color: var(--lc-text);
     color: var(--lc-surface);
+  }
+  .seg {
+    border: none;
+    border-radius: 9px;
+    color: var(--lc-muted);
+  }
+  .seg[aria-pressed="true"] {
+    background: var(--lc-surface);
+    color: var(--lc-text);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  }
+  .field-error {
+    margin: 2px 0 0;
+    color: var(--lc-bad-text);
+    font-size: 14px;
   }
   .row-toggle {
     display: flex;
@@ -818,24 +935,21 @@ export const programStyles = css`
     font-size: 15px;
   }
   .errors {
-    color: var(--lp-error);
+    color: var(--lc-bad-text);
     font-size: 14px;
     margin: 0 0 12px;
     padding-left: 18px;
   }
+  /* Full-width buttons, as big as the other sheets' (#24). */
   .actions {
     display: flex;
     gap: 8px;
-    justify-content: flex-end;
-    flex-wrap: wrap;
-  }
-  .actions .grow {
-    margin-right: auto;
   }
   .btn {
-    min-height: 44px;
-    padding: 0 18px;
-    border-radius: 22px;
+    flex: 1;
+    min-height: 48px;
+    padding: 0 12px;
+    border-radius: 24px;
     font-weight: 600;
     background: var(--lc-tile);
   }
@@ -844,10 +958,11 @@ export const programStyles = css`
     color: var(--lc-surface);
   }
   .btn.danger {
-    color: var(--lp-error);
+    color: var(--lc-bad-text);
   }
   .btn.danger.confirm {
-    background: var(--lp-error);
+    background: var(--lc-bad-text);
     color: var(--lc-surface);
   }
-`;
+`,
+];

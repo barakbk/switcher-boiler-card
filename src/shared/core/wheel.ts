@@ -110,3 +110,8 @@ export function arcPoint(cx: number, cy: number, r: number, fraction: number): {
   const a = (Math.min(1, Math.max(0, fraction)) * 2 * Math.PI);
   return { x: cx + r * Math.sin(a), y: cy - r * Math.cos(a) };
 }
+
+/** Whether a turn from one value to another reached or passed a mark (every `step`), either way. */
+export function passedMark(from: number, to: number, step: number): boolean {
+  return to > from ? Math.floor(to / step) > Math.floor(from / step) : Math.ceil(to / step) < Math.ceil(from / step);
+}

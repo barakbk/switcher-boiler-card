@@ -61,8 +61,8 @@ afterEach(() => {
 });
 
 async function mount(hass: unknown, config: Record<string, unknown> = { entity: "switch.water_heater" }) {
-  card = document.createElement("switcher-boiler-card") as unknown as Card;
-  card.setConfig({ type: "custom:switcher-boiler-card", ...config });
+  card = document.createElement("switcher-heater-card") as unknown as Card;
+  card.setConfig({ type: "custom:switcher-heater-card", ...config });
   card.hass = hass;
   document.body.append(card);
   for (let i = 0; i < 5; i++) {
@@ -74,22 +74,22 @@ async function mount(hass: unknown, config: Record<string, unknown> = { entity: 
 const text = (c: Card) => c.shadowRoot!.textContent!.replace(/\s+/g, " ");
 const buttons = (c: Card) => [...c.shadowRoot!.querySelectorAll("button")];
 
-describe("Switcher boiler card", () => {
+describe("Switcher heater card", () => {
   it("registers itself for the card picker under its public name", () => {
-    expect(customElements.get("switcher-boiler-card")).toBeDefined();
-    expect(customElements.get("switcher-boiler-wheel")).toBeDefined();
-    const entry = (window as unknown as { customCards: { type: string; name: string }[] }).customCards.find((c) => c.type === "switcher-boiler-card");
-    expect(entry?.name).toBe("Switcher boiler");
+    expect(customElements.get("switcher-heater-card")).toBeDefined();
+    expect(customElements.get("switcher-heater-wheel")).toBeDefined();
+    const entry = (window as unknown as { customCards: { type: string; name: string }[] }).customCards.find((c) => c.type === "switcher-heater-card");
+    expect(entry?.name).toBe("Switcher heater");
   });
 
   it("rejects a bad configuration", () => {
-    const c = document.createElement("switcher-boiler-card") as unknown as Card;
-    expect(() => c.setConfig({ type: "custom:switcher-boiler-card", presets: [15, 200] })).toThrow(/presets/);
-    expect(() => c.setConfig({ type: "custom:switcher-boiler-card", center_minutes: 0 })).toThrow(/center_minutes/);
+    const c = document.createElement("switcher-heater-card") as unknown as Card;
+    expect(() => c.setConfig({ type: "custom:switcher-heater-card", presets: [15, 200] })).toThrow(/presets/);
+    expect(() => c.setConfig({ type: "custom:switcher-heater-card", center_minutes: 0 })).toThrow(/center_minutes/);
   });
 
   it("picks the first Switcher for a new card", () => {
-    const ctor = customElements.get("switcher-boiler-card") as unknown as { getStubConfig(h: unknown): unknown };
+    const ctor = customElements.get("switcher-heater-card") as unknown as { getStubConfig(h: unknown): unknown };
     expect(ctor.getStubConfig(makeHass().hass)).toEqual({ entity: "switch.water_heater" });
     expect(ctor.getStubConfig({ ...makeHass().hass, entities: {} })).toEqual({});
   });
@@ -129,6 +129,6 @@ describe("Switcher boiler card", () => {
   it("says what to do when no Switcher is found", async () => {
     const { hass } = makeHass();
     const c = await mount({ ...hass, entities: {}, states: {} }, {});
-    expect(text(c)).toContain("No Switcher found");
+    expect(text(c)).toContain("No Switcher boiler found");
   });
 });

@@ -5,11 +5,11 @@ blueprint:
     with the program label; each block of the schedule is one run, and the boiler runs until
     the block ends (1 to 150 minutes). A block whose data has `enabled: false` is skipped.
     A block whose data has a `date` (YYYY-MM-DD) is a one-time run and only runs on that date.
-    A run that is already going is never shortened. Made for the Switcher Boiler card, which
+    A run that is already going is never shortened. Made for the Switcher Heater card, which
     creates and edits the programs.
   domain: automation
   author: barakbk
-  source_url: https://github.com/barakbk/switcher-boiler-card/blob/main/blueprints/automation/switcher_programs.yaml
+  source_url: https://github.com/barakbk/switcher-heater-card/blob/main/blueprints/automation/switcher_programs.yaml
   homeassistant:
     # schedule.block_started got its current name in 2026.7.
     min_version: "2026.7.0"
@@ -97,6 +97,7 @@ actions:
             block_end: "{{ state_attr(repeat.item, 'next_event') }}"
             started: false
             skip: false
+            missed: ""
           note: >-
             While a block runs, the schedule's next_event is the end of that block, and the
             block's data (enabled, date) shows as attributes.
@@ -123,6 +124,8 @@ actions:
                       skip: >-
                         {{ running_until >= as_timestamp(block_end) - 60
                            or as_timestamp(block_end) - as_timestamp(now()) < 30 }}
+                      missed: >-
+                        {{ "the boiler wasn't ready in time" if skip and running_until < as_timestamp(block_end) - 60 else '' }}
                     note: >-
                       Never shorten a run that is already going (started by hand or by another
                       program), and don't start once the block is over. 150 min is the Switcher's
@@ -152,6 +155,19 @@ actions:
                           started: "{{ wait.completed }}"
                 until: "{{ skip or started or repeat.index >= 2 }}"
               note: First attempt, and one retry.
+            - variables:
+                missed: "{{ missed if skip or started else \"the boiler didn't turn on\" }}"
+            - if: "{{ missed != '' and states[program] is not none }}"
+              then:
+                - action: logbook.log
+                  data:
+                    name: "{{ program_name }}"
+                    message: "didn't run: {{ missed }}"
+                    entity_id: "{{ program }}"
+                  continue_on_error: true
+              note: >-
+                In the program's logbook, for the card: a one-time run that didn't happen stays in its
+                list for a day with this reason. The words "didn't run: " are what it looks for.
             - if: "{{ not skip and not started }}"
               then: !input on_failure
               note: Both attempts failed.

@@ -58,3 +58,48 @@ export function autoOffMinutes(state: HassEntityState | undefined): number | nul
 export function clockTime(ms: number, timeZone?: string): string {
   return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone }).format(ms);
 }
+
+/** When it's next `hh:mm` locally, on the minute (from one minute to a day ahead). */
+export function nextClockAt(hhmm: string, nowMs: number, timeZone?: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm);
+  if (!m) return null;
+  const want = Number(m[1]) * 60 + Number(m[2]);
+  const base = nowMs - (nowMs % 60_000);
+  const parts = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone }).formatToParts(base);
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+  let diff = want - ((get("hour") % 24) * 60 + get("minute"));
+  if (diff <= 0) diff += 1440;
+  // On a night the clocks change, the wall clock and the real minutes differ by an hour: check
+  // the answer against the clock and move it by that hour if it misses.
+  const target = `${String(Math.floor(want / 60)).padStart(2, "0")}:${m[2]}`;
+  for (const adj of [0, -60, 60]) {
+    const d = diff + adj;
+    if (d >= 1 && clockTime(base + d * 60_000, timeZone) === target) return base + d * 60_000;
+  }
+  return base + diff * 60_000;
+}
+
+const fmtDate = (opts: Intl.DateTimeFormatOptions, timeZone?: string) => new Intl.DateTimeFormat("en-GB", { ...opts, timeZone });
+
+/** "2026-12-17" in the given time zone. */
+export function localDate(ms: number, timeZone?: string): string {
+  const p = fmtDate({ year: "numeric", month: "2-digit", day: "2-digit" }, timeZone).formatToParts(ms);
+  const get = (t: string) => p.find((x) => x.type === t)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+/** Days from one "YYYY-MM-DD" to another, by the calendar (a 23- or 25-hour day still counts as one). */
+export function dayDiff(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+
+/** "Today 05:01", "Yesterday 23:40", "Sun 07:30" (within a week ahead or behind), or "12 August". */
+export function relativeTime(ms: number, nowMs: number, timeZone?: string): string {
+  const days = dayDiff(localDate(nowMs, timeZone), localDate(ms, timeZone));
+  const time = clockTime(ms, timeZone);
+  if (days === 0) return `Today ${time}`;
+  if (days === -1) return `Yesterday ${time}`;
+  if (days === 1) return `Tomorrow ${time}`;
+  if (Math.abs(days) < 6) return `${fmtDate({ weekday: "short" }, timeZone).format(ms)} ${time}`;
+  return fmtDate({ day: "numeric", month: "long" }, timeZone).format(ms);
+}

@@ -1,6 +1,6 @@
 import { css, html, LitElement, nothing, svg } from "lit";
-import { angleOf, arcPoint, DEFAULT_ANCHORS, dragPosition, keyValue, startPosition, TIMER_MAX, valueAt, WHEEL_MAX } from "./shared/core/wheel";
-import { defineOnce } from "./shared/ui/define";
+import { angleOf, arcPoint, DEFAULT_ANCHORS, dragPosition, keyValue, startPosition, TIMER_MAX, valueAt, WHEEL_MAX } from "../core/wheel";
+import { defineOnce } from "./define";
 
 /** Drawing units (the SVG viewBox): a 280-unit square, ring of radius 104 and width 24. */
 export const RING = { size: 280, centre: 140, radius: 104, width: 24 } as const;
@@ -63,12 +63,12 @@ export class LocalBoilerWheel extends LitElement {
   static override styles = css`
     :host {
       display: block;
-      --wheel-accent: var(--switcher-boiler-accent, var(--lc-heat, #c2410c));
+      --wheel-accent: var(--switcher-heater-accent, var(--lc-heat, #c2410c));
       --wheel-track: color-mix(in srgb, var(--primary-text-color, #212121) 12%, transparent);
     }
     .wheel {
       position: relative;
-      width: min(100%, 280px);
+      width: min(100%, var(--dial-size, 280px));
       aspect-ratio: 1;
       margin: 0 auto;
     }
@@ -85,7 +85,7 @@ export class LocalBoilerWheel extends LitElement {
       -webkit-tap-highlight-color: transparent;
     }
     .dial:focus-visible {
-      box-shadow: 0 0 0 3px var(--primary-color, #03a9f4);
+      box-shadow: 0 0 0 3px var(--lc-focus, var(--primary-color, #03a9f4));
     }
     :host([disabled]) .dial {
       cursor: default;
@@ -314,10 +314,10 @@ export class LocalBoilerWheel extends LitElement {
   }
 }
 
-defineOnce("switcher-boiler-wheel", LocalBoilerWheel);
+defineOnce("switcher-heater-wheel", LocalBoilerWheel);
 
 declare global {
   interface HTMLElementTagNameMap {
-    "switcher-boiler-wheel": LocalBoilerWheel;
+    "switcher-heater-wheel": LocalBoilerWheel;
   }
 }

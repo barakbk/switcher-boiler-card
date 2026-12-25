@@ -24,6 +24,6 @@ jobs:
         run: |
           v="$(node -p "require('./package.json').version")"
           [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "package.json is $v, tag is ${GITHUB_REF_NAME}"; exit 1; }
-      - run: gh release upload "${GITHUB_REF_NAME}" dist/switcher-boiler-card.js --clobber
+      - run: gh release upload "${GITHUB_REF_NAME}" dist/switcher-heater-card.js --clobber
         env:
           GH_TOKEN: ${{ github.token }}

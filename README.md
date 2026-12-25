@@ -1,4 +1,4 @@
-# Switcher Boiler Card
+# Switcher Heater Card
 
 A Home Assistant dashboard card for a [Switcher](https://www.home-assistant.io/integrations/switcher_kis/)
 water heater (boiler). Everything runs locally through Home Assistant: no cloud, no extra network calls.
@@ -25,22 +25,22 @@ water heater (boiler). Everything runs locally through Home Assistant: no cloud,
 
 ### HACS
 
-1. HACS → ⋮ → **Custom repositories** → add `https://github.com/barakbk/switcher-boiler-card`, type **Dashboard**.
-2. Install **Switcher Boiler Card**, then reload the browser.
+1. HACS → ⋮ → **Custom repositories** → add `https://github.com/barakbk/switcher-heater-card`, type **Dashboard**.
+2. Install **Switcher Heater Card**, then reload the browser.
 
 ### By hand
 
-1. Download `switcher-boiler-card.js` from the [latest release](https://github.com/barakbk/switcher-boiler-card/releases/latest)
+1. Download `switcher-heater-card.js` from the [latest release](https://github.com/barakbk/switcher-heater-card/releases/latest)
    into `config/www/`.
-2. Settings → Dashboards → ⋮ → **Resources** → add `/local/switcher-boiler-card.js` as a JavaScript module.
+2. Settings → Dashboards → ⋮ → **Resources** → add `/local/switcher-heater-card.js` as a JavaScript module.
 
 ## Add the card
 
-Edit a dashboard → **Add card** → **Switcher boiler**. It picks your first Switcher; change it in the
+Edit a dashboard → **Add card** → **Switcher heater**. It picks your first Switcher; change it in the
 visual editor if you have more than one. In YAML:
 
 ```yaml
-type: custom:switcher-boiler-card
+type: custom:switcher-heater-card
 entity: switch.water_heater
 ```
 
@@ -89,10 +89,10 @@ The card uses your Home Assistant theme. To change its colours:
 
 | Variable | What |
 |---|---|
-| `--switcher-boiler-accent` | Wheel and heating colour |
-| `--switcher-boiler-scheduled-color` | Scheduled runs in History |
-| `--switcher-boiler-manual-color` | Manual runs |
-| `--switcher-boiler-outside-color` | Runs started outside Home Assistant |
+| `--switcher-heater-accent` | Wheel and heating colour |
+| `--switcher-heater-scheduled-color` | Scheduled runs in History |
+| `--switcher-heater-manual-color` | Manual runs |
+| `--switcher-heater-outside-color` | Runs started outside Home Assistant |
 
 ## Development
 
@@ -100,7 +100,7 @@ The card uses your Home Assistant theme. To change its colours:
 npm ci
 npm test          # unit tests
 npm run typecheck
-npm run build     # dist/switcher-boiler-card.js
+npm run build     # dist/switcher-heater-card.js
 ```
 
 This repository is exported from a private one where the card is developed and tested against a

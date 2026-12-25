@@ -283,7 +283,7 @@ export function runDetail(run: Run): string {
   const parts: string[] = [];
   if (run.kind === "scheduled") parts.push(run.program ?? run.who ?? "Automation");
   else if (run.kind === "manual") parts.push(run.who ?? "Someone");
-  else parts.push("Switcher app or button");
+  else parts.push("App or button");
   if (run.planned !== null) {
     const set = `set ${formatLength(run.planned * 60_000)}`;
     // A program's length is known, and a device run that ran its course shows it on the right.

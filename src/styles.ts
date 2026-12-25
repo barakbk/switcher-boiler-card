@@ -3,7 +3,7 @@ import { css } from "lit";
 /** The boiler card's own rules; the shared look comes from sharedStyles and programStyles, listed before these. */
 export const boilerStyles = css`
   :host {
-    --lb-hot: var(--switcher-boiler-accent, var(--lc-heat));
+    --lb-hot: var(--switcher-heater-accent, var(--lc-heat));
   }
   button:disabled {
     cursor: default;
@@ -17,63 +17,8 @@ export const boilerStyles = css`
     color: var(--lc-text);
     font-weight: 600;
   }
-  switcher-boiler-wheel {
+  switcher-heater-wheel {
     margin: 4px auto 12px;
-  }
-  /* Three rows: the big line sits in the exact centre whatever is above or below it, and the two
-     small lines are the same distance from it. */
-  .power {
-    border-radius: 50%;
-    display: grid;
-    grid-template-rows: 1fr auto 1fr;
-    justify-items: center;
-    row-gap: 6px;
-    background: var(--lc-tile);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
-    touch-action: manipulation;
-    transition: background-color 0.25s;
-  }
-  .power.on {
-    background: color-mix(in srgb, var(--lb-hot) 16%, var(--lc-surface));
-  }
-  .power .big {
-    grid-row: 2;
-    font-size: 34px;
-    font-weight: 600;
-    line-height: 1.05;
-    font-variant-numeric: tabular-nums;
-  }
-  /* A countdown with hours ("1:30:00") would nearly touch the ring. */
-  .power .big.long {
-    font-size: 30px;
-  }
-  /* "Not responding": words, not a number; one line inside the circle. */
-  .power .big.words {
-    font-size: 22px;
-  }
-  .power .unit {
-    font-size: 15px;
-    font-weight: 500;
-    margin-left: 2px;
-  }
-  .power .sub,
-  .power .so-far {
-    font-size: 13px;
-    color: var(--lc-muted);
-    text-align: center;
-    line-height: 1.25;
-    font-variant-numeric: tabular-nums;
-  }
-  .power .sub {
-    grid-row: 3;
-    align-self: start;
-    max-width: 80%;
-  }
-  /* This run's time so far, above the big line. */
-  .power .so-far {
-    grid-row: 1;
-    align-self: end;
-    white-space: nowrap;
   }
   .presets {
     display: grid;
@@ -135,9 +80,9 @@ export const boilerStyles = css`
   }
   /* ------------------------------------------------------------- history */
   .history {
-    --k-scheduled: var(--switcher-boiler-scheduled-color, #1d9e75);
-    --k-manual: var(--switcher-boiler-manual-color, #7f77dd);
-    --k-outside: var(--switcher-boiler-outside-color, #878787);
+    --k-scheduled: var(--switcher-heater-scheduled-color, #1d9e75);
+    --k-manual: var(--switcher-heater-manual-color, #7f77dd);
+    --k-outside: var(--switcher-heater-outside-color, #878787);
   }
   .k-scheduled {
     --k: var(--k-scheduled);

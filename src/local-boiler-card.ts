@@ -1,7 +1,8 @@
 import { html, LitElement, nothing, type TemplateResult } from "lit";
+import { checkConfig, type ConfigRule } from "./shared/core/config-check";
 import {
-  autoOffCall, autoOffChoices, boilerCall, boilerStatus, findBoilerEntities, firstSwitcher, formatDuration, pendingDone,
-  readAutoOff, readNumber, runningPreset, runSoFar, type BoilerEntities, type BoilerPending, type BoilerStatus,
+  autoOffCall, autoOffChoices, findBoilerEntities, firstSwitcher, formatDuration,
+  readAutoOff, readNumber, type BoilerEntities, type BoilerStatus,
 } from "./shared/core/boiler";
 import { runCalls } from "./shared/core/commands";
 import { entityName } from "./shared/core/discovery";
@@ -11,18 +12,18 @@ import {
   type HistoryPoint, type LogbookEntry, type Run, type RunKind, type StatHour,
 } from "./shared/core/history";
 import { addDays, BOILER_PROGRAMS, weekdayOf, type Weekday } from "./shared/core/programs";
-import { clockTime, formatRemaining } from "./shared/core/time";
+import { clockTime } from "./shared/core/time";
 import type { HassLike } from "./shared/core/types";
-import { commitFor, DEFAULT_ANCHORS, ringFill, TIMER_MAX, WHEEL_MAX, type WheelCommit } from "./shared/core/wheel";
+import { TIMER_MAX, WHEEL_MAX } from "./shared/core/wheel";
+import { BoilerDial, boilerDialStyles, PENDING_TIMEOUT_MS } from "./shared/ui/boiler-dial";
 import { defineOnce } from "./shared/ui/define";
-import { errorText, ToastController } from "./shared/ui/feedback";
+import { failed, ToastController } from "./shared/ui/feedback";
 import { programStyles, ProgramsController } from "./shared/ui/programs";
+import { stepperStyles } from "./shared/ui/stepper";
 import { sharedStyles } from "./shared/ui/shared-styles";
 import { boilerStyles } from "./styles";
-import type { WheelValueEvent } from "./wheel";
-import "./wheel";
 
-export const BOILER_CARD_VERSION = "0.10.2";
+export const BOILER_CARD_VERSION = "0.10.5";
 
 export interface BoilerCardConfig {
   type: string;
@@ -44,11 +45,17 @@ export interface BoilerCardConfig {
   price?: string;
 }
 
+/** What each optional setting must be (a wrong one shows as the card's error). */
+const CONFIG_RULES: Partial<Record<keyof BoilerCardConfig, ConfigRule>> = {
+  entity: { entity: ["switch"] }, title: "text", program_label: "text", automation: { entity: ["automation"] }, price: { entity: ["sensor", "input_number", "number"] },
+  show_programs: "flag", show_history: "flag",
+};
+
 /** The History tab lists this many days, today included. */
 export const HISTORY_DAYS = 10;
 /** How far back the logbook is read for the start of the run going now. */
 export const RUN_LOOKBACK_MS = 24 * 3600_000;
-/** Days of runs listed before "Show more": the week chart above already covers them all. */
+/** Days of runs listed before "Show earlier days": the week chart above already covers them all. */
 export const HISTORY_FIRST_DAYS = 3;
 /** The week chart and its totals. */
 const WEEK_DAYS = 7;
@@ -88,8 +95,7 @@ const KIND_ICON: Record<RunKind, TemplateResult> = {
 
 export const DEFAULT_AUTOMATION = "automation.boiler_run_programs";
 export const DEFAULT_PRESETS: readonly number[] = [15, 30, 45, 60];
-/** The Switcher reports the new shutdown time about 4 s after a command (Phase 0, P6). */
-export const PENDING_TIMEOUT_MS = 10_000;
+export { PENDING_TIMEOUT_MS };
 
 const DAY_SHORT: Record<Weekday, string> = {
   sunday: "Sun", monday: "Mon", tuesday: "Tue", wednesday: "Wed", thursday: "Thu", friday: "Fri", saturday: "Sat",
@@ -97,22 +103,20 @@ const DAY_SHORT: Record<Weekday, string> = {
 export class LocalBoilerCard extends LitElement {
   static override properties = {
     _config: { state: true },
-    _drag: { state: true },
     _tab: { state: true },
     _history: { state: true },
     _filter: { state: true },
     _allDays: { state: true },
   };
 
-  static override styles = [sharedStyles, programStyles, boilerStyles];
+  static override styles = [sharedStyles, programStyles, stepperStyles, boilerDialStyles, boilerStyles];
 
   declare _config: BoilerCardConfig | undefined;
-  declare _drag: number | undefined;
   declare _tab: Tab;
   /** The History tab's data: read when the tab is opened, never before. */
   declare _history: HistoryState;
   declare _filter: HistoryFilter;
-  /** Every day's runs listed, after "Show more". */
+  /** Every day's runs listed, after "Show earlier days". */
   declare _allDays: boolean;
 
   /** Number of renders, for the "no needless re-render" test. */
@@ -123,8 +127,12 @@ export class LocalBoilerCard extends LitElement {
   private _hass?: HassLike;
   private ents: BoilerEntities | null = null;
   private relevant = new Set<string>();
-  private pending: BoilerPending | null = null;
-  private pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  private dial = new BoilerDial(this, {
+    ents: () => this.ents,
+    centre: () => this._config?.center_minutes,
+    anchors: () => this._config?.anchors,
+    runStart: () => this.runStartAt(),
+  });
   private autoOffPending: { minutes: number; timer: ReturnType<typeof setTimeout> } | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private toasts = new ToastController(this);
@@ -137,7 +145,6 @@ export class LocalBoilerCard extends LitElement {
   constructor() {
     super();
     this._config = undefined;
-    this._drag = undefined;
     this._tab = "control";
     this._history = { loading: false, error: null, data: null };
     this._filter = "all";
@@ -147,7 +154,7 @@ export class LocalBoilerCard extends LitElement {
   // ------------------------------------------------------------------ Home Assistant API
 
   setConfig(config: BoilerCardConfig): void {
-    if (!config || typeof config !== "object") throw new Error("Invalid configuration");
+    checkConfig(config, CONFIG_RULES);
     // Anchors are places on one round (they repeat on every round); quick timers go up to the longest timer.
     for (const [key, max] of [["anchors", WHEEL_MAX], ["presets", TIMER_MAX]] as const) {
       const v = config[key];
@@ -184,7 +191,7 @@ export class LocalBoilerCard extends LitElement {
         void this.loadHistory();
       }, HISTORY_REFRESH_MS);
     }
-    if (this.pending && this.ents && pendingDone(hass, this.ents, this.pending)) this.setPending(null);
+    this.dial.hassChanged();
     if (this.autoOffPending && this.ents && readAutoOff(hass, this.ents) === this.autoOffPending.minutes) {
       clearTimeout(this.autoOffPending.timer);
       this.autoOffPending = null;
@@ -231,12 +238,11 @@ export class LocalBoilerCard extends LitElement {
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
-    for (const t of [this.pendingTimer, this.autoOffPending?.timer, this.historyTimer]) if (t) clearTimeout(t);
+    for (const t of [this.autoOffPending?.timer, this.historyTimer]) if (t) clearTimeout(t);
     if (this.tickTimer) clearInterval(this.tickTimer);
-    this.pendingTimer = this.tickTimer = this.historyTimer = null;
-    // Nothing can clear these while the card is away; the next state shows what really happened.
+    this.tickTimer = this.historyTimer = null;
+    // Nothing can clear this while the card is away; the next state shows what really happened.
     this.autoOffPending = null;
-    this.pending = null;
   }
 
   // ------------------------------------------------------------------ derived data
@@ -336,7 +342,7 @@ export class LocalBoilerCard extends LitElement {
         ]);
         this._history = { loading: false, error: null, data: { entries, shutdown, power, cost, users, loadedAt: this.clock() } };
       } catch (err) {
-        this._history = { ...this._history, loading: false, error: `Couldn't read the history${errorText(err) ? `: ${errorText(err)}` : ""}` };
+        this._history = { ...this._history, loading: false, error: failed("Couldn't read the history", err) };
       }
     })();
     this.historyLoading = run;
@@ -360,7 +366,7 @@ export class LocalBoilerCard extends LitElement {
   };
 
   private status(): BoilerStatus | null {
-    return this._hass && this.ents ? boilerStatus(this._hass, this.ents, this.clock()) : null;
+    return this.dial.status();
   }
 
   private time(ms: number): string {
@@ -429,69 +435,7 @@ export class LocalBoilerCard extends LitElement {
     this.showToast(text);
   }
 
-  private setPending(pending: BoilerPending | null): void {
-    this.pending = pending;
-    if (this.pendingTimer) clearTimeout(this.pendingTimer);
-    this.pendingTimer = null;
-    if (pending) {
-      this.pendingTimer = setTimeout(() => {
-        if (this.pending !== pending) return;
-        this.pending = null;
-        this.showToast("The boiler didn't respond. Check that it's online.");
-        this.requestUpdate();
-      }, PENDING_TIMEOUT_MS);
-    }
-    this.requestUpdate();
-  }
-
   // ------------------------------------------------------------------ boiler actions
-
-  private async act(commit: WheelCommit): Promise<void> {
-    const hass = this._hass;
-    const ents = this.ents;
-    const status = this.status();
-    if (!hass || !ents || !status) return;
-    if (status.kind === "offline") {
-      this.showToast("The boiler isn't responding");
-      return;
-    }
-    // Already off, and nothing on its way: nothing to send.
-    if (commit.action === "off" && status.kind === "off" && this.pending?.action !== "timer") {
-      this.requestUpdate();
-      return;
-    }
-    const pending: BoilerPending =
-      commit.action === "off" ? { action: "off" } : { action: "timer", minutes: commit.minutes, endMs: this.clock() + commit.minutes * 60_000 };
-    this.setPending(pending);
-    try {
-      await runCalls(hass, [boilerCall(ents.switch, commit)]);
-    } catch (err) {
-      if (this.pending === pending) this.setPending(null);
-      this.showToast(`Couldn't reach the boiler${errorText(err) ? `: ${errorText(err)}` : ""}`);
-    }
-  }
-
-  private isOn(status: BoilerStatus): boolean {
-    if (this.pending) return this.pending.action === "timer";
-    return status.kind === "running";
-  }
-
-  private centrePress(status: BoilerStatus): void {
-    void this.act(this.isOn(status) ? { action: "off" } : { action: "timer", minutes: this._config?.center_minutes ?? WHEEL_MAX });
-  }
-
-  private onWheelChanging = (e: CustomEvent<WheelValueEvent>) => {
-    this._drag = e.detail.minutes;
-  };
-
-  private onWheelChanged = (e: CustomEvent<WheelValueEvent>) => {
-    this._drag = undefined;
-    void this.act(commitFor(e.detail.minutes));
-  };
-
-  private onWheelCancel = () => {
-    this._drag = undefined;
-  };
 
   private async setAutoOff(minutes: number): Promise<void> {
     const hass = this._hass;
@@ -511,7 +455,7 @@ export class LocalBoilerCard extends LitElement {
     } catch (err) {
       clearTimeout(timer);
       this.autoOffPending = null;
-      this.showToast(`Couldn't change the auto-off${errorText(err) ? `: ${errorText(err)}` : ""}`);
+      this.showToast(failed("Couldn't change the auto-off", err));
       this.requestUpdate();
     }
   }
@@ -538,20 +482,20 @@ export class LocalBoilerCard extends LitElement {
     const status = this.status();
     if (!this.ents || !status) {
       return html`<ha-card><div class="header"><h2 class="title">${title}</h2></div>
-        <div class="empty">No Switcher found. Choose its switch in the card settings.</div></ha-card>`;
+        <div class="empty">No Switcher boiler found. Choose its switch in the card settings.</div></ha-card>`;
     }
-    const on = this.isOn(status);
-    const stateText = status.kind === "offline" ? "Not responding" : this.pending ? (this.pending.action === "off" ? "Turning off…" : "Starting…") : on ? "On" : "Off";
+    const on = this.dial.isOn(status);
+    const stateText = status.kind === "offline" ? "Not responding" : this.dial.pending ? (this.dial.pending.action === "off" ? "Turning off…" : "Starting…") : on ? "On" : "Off";
     const tabs = config.show_history !== false;
     const tab = tabs ? this._tab : "control";
-    const control = html`${this.renderWheel(status)}
+    const control = html`${this.dial.render(status)}
       ${this.renderPresets(status)}
       ${this.renderReadings(status)}
       ${config.show_programs === false ? nothing : this.programs.renderList()}`;
     return html`<ha-card>
       <div class="header">
         <h2 class="title">${title}</h2>
-        <span class="state ${on ? "on" : ""}" role="status">${stateText}</span>
+        <span class="state ${status.kind === "offline" ? "problem" : on ? "on" : ""}" role="status">${stateText}</span>
       </div>
       ${tabs
         ? html`<div class="tabs" role="tablist" aria-label="${title} views" @keydown=${this.onTabKey}>
@@ -575,92 +519,16 @@ export class LocalBoilerCard extends LitElement {
     </ha-card>`;
   }
 
-  private renderWheel(status: BoilerStatus): TemplateResult {
-    const centre = this._config?.center_minutes ?? WHEEL_MAX;
-    const offline = status.kind === "offline";
-    const drag = this._drag;
-    const pending = this.pending;
-    let minutes = 0;
-    let fraction = 0;
-    let big = "Off";
-    let unit = "";
-    let sub = `Tap for ${formatDuration(centre)}`;
-    let valueText = "Off";
-    let soFarLine = "";
-    if (offline) {
-      big = "Not responding";
-      sub = status.lastSeen ? `Last seen ${this.time(Date.parse(status.lastSeen))}` : "Not found";
-    } else if (drag !== undefined) {
-      minutes = drag;
-      fraction = drag / WHEEL_MAX;
-      big = drag === 0 ? "Off" : String(drag);
-      unit = drag === 0 ? "" : "min";
-      sub = drag === 0 ? "Let go to turn off" : "Let go to start";
-    } else if (pending?.action === "timer") {
-      minutes = Math.min(TIMER_MAX, pending.minutes);
-      fraction = minutes / WHEEL_MAX;
-      big = String(pending.minutes);
-      unit = "min";
-      sub = "Starting…";
-      valueText = `Starting for ${pending.minutes} minutes`;
-    } else if (pending?.action === "off") {
-      sub = "Turning off…";
-    } else if (status.kind === "running") {
-      const rem = status.remaining;
-      const start = this.runStartAt();
-      const soFar = start === null ? null : runSoFar(this.clock() - start, rem);
-      if (rem !== null) {
-        fraction = ringFill(rem);
-        minutes = Math.min(TIMER_MAX, Math.ceil(rem / 60));
-        big = formatRemaining(rem);
-        sub = `Off at ${this.time(this.clock() + rem * 1000)}`;
-        valueText = status.overMax ? `${Math.ceil(rem / 60)} minutes left, more than the wheel shows` : `${minutes} minutes left`;
-        // With an end time, the third line is this run's time so far and in all.
-        soFarLine = soFar?.text ?? "";
-      } else {
-        fraction = 1;
-        minutes = WHEEL_MAX;
-        // No end time: the third line is only how long it has been on.
-        big = "On";
-        const auto = readAutoOff(this._hass!, this.ents!);
-        sub = auto !== null ? `Turns off after ${formatDuration(auto)}` : "No end time";
-        soFarLine = soFar?.text ?? "";
-        valueText = "On, no end time";
-      }
-      if (soFar) valueText += `, ${soFar.spoken}`;
-    }
-    return html`<switcher-boiler-wheel
-      label="Boiler timer"
-      .minutes=${minutes}
-      .fraction=${fraction}
-      .anchors=${this._config?.anchors ?? DEFAULT_ANCHORS}
-      value-text=${valueText}
-      ?disabled=${offline}
-      @wheel-changing=${this.onWheelChanging}
-      @wheel-changed=${this.onWheelChanged}
-      @wheel-cancel=${this.onWheelCancel}
-    >
-      <button class="power ${this.isOn(status) ? "on" : ""}" ?disabled=${offline} @click=${() => this.centrePress(status)}>
-        ${soFarLine ? html`<span class="so-far">${soFarLine}</span>` : nothing}
-        <span class="big ${offline ? "words" : big.length > 5 ? "long" : ""}">${big}${unit ? html`<span class="unit"> ${unit}</span>` : nothing}</span>
-        <span class="sub">${sub}</span>
-        <span class="sr">${this.isOn(status) ? ". Turns the boiler off" : `. Starts the boiler for ${formatDuration(centre)}`}</span>
-      </button>
-    </switcher-boiler-wheel>`;
-  }
-
   private renderPresets(status: BoilerStatus): TemplateResult {
     const presets = this._config?.presets ?? DEFAULT_PRESETS;
-    const running = this.pending
-      ? this.pending.action === "timer" ? this.pending.minutes : null
-      : runningPreset(this._hass!, this.ents!, presets);
+    const running = this.dial.preset(presets);
     return html`<div class="presets" role="group" aria-label="Quick timers">
       ${presets.map(
         (p) => html`<button
           class="preset"
           aria-pressed=${running === p ? "true" : "false"}
           ?disabled=${status.kind === "offline"}
-          @click=${() => void this.act({ action: "timer", minutes: p })}
+          @click=${() => void this.dial.act({ action: "timer", minutes: p })}
         >${p} min</button>`,
       )}
     </div>`;
@@ -701,7 +569,7 @@ export class LocalBoilerCard extends LitElement {
     const { loading, error, data } = this._history;
     if (!data) {
       return error
-        ? html`<div class="banner" role="alert"><span>${error}</span><button @click=${() => void this.loadHistory()}>Try again</button></div>`
+        ? html`<div class="banner" role="alert"><span>${error}</span><button class="pill" @click=${() => void this.loadHistory()}>Try again</button></div>`
         : html`<div class="empty" role="status">${loading ? "Loading history…" : ""}</div>`;
     }
     const hass = this._hass!;
@@ -758,7 +626,7 @@ export class LocalBoilerCard extends LitElement {
       byDay.set(d, [...(byDay.get(d) ?? []), r]);
     }
     return html`<div class="history">
-      ${error ? html`<div class="banner" role="alert"><span>${error}</span><button @click=${() => void this.loadHistory()}>Try again</button></div>` : nothing}
+      ${error ? html`<div class="banner" role="alert"><span>${error}</span><button class="pill" @click=${() => void this.loadHistory()}>Try again</button></div>` : nothing}
       <div class="week-head">
         <span class="week-total">${formatLength(weekMinutes * 60_000)}</span>
         <span class="week-sub">${summary.join(" · ")}</span>
@@ -802,7 +670,7 @@ export class LocalBoilerCard extends LitElement {
             </section>`;
           })}
       ${!this._allDays && byDay.size > HISTORY_FIRST_DAYS
-        ? html`<button class="more" @click=${() => (this._allDays = true)}>Show ${byDay.size - HISTORY_FIRST_DAYS} more ${byDay.size - HISTORY_FIRST_DAYS === 1 ? "day" : "days"}</button>`
+        ? html`<button class="more" @click=${() => (this._allDays = true)}>Show earlier days</button>`
         : nothing}
       <div class="foot">${loading ? "Updating…" : `Showing the last ${HISTORY_DAYS} days`}</div>
     </div>`;
@@ -842,11 +710,11 @@ export class LocalBoilerCard extends LitElement {
 
 }
 
-defineOnce("switcher-boiler-card", LocalBoilerCard);
+defineOnce("switcher-heater-card", LocalBoilerCard);
 
 declare global {
   interface HTMLElementTagNameMap {
-    "switcher-boiler-card": LocalBoilerCard;
+    "switcher-heater-card": LocalBoilerCard;
   }
   interface Window {
     customCards?: import("./shared/ui/define").CustomCardEntry[];
@@ -854,10 +722,10 @@ declare global {
 }
 
 window.customCards = window.customCards ?? [];
-if (!window.customCards.some((c) => c.type === "switcher-boiler-card")) {
+if (!window.customCards.some((c) => c.type === "switcher-heater-card")) {
   window.customCards.push({
-    type: "switcher-boiler-card",
-    name: "Switcher boiler",
+    type: "switcher-heater-card",
+    name: "Switcher heater",
     description: "Switcher water heater: a 60-minute wheel, quick timers, auto-off and weekly programs. Works without the cloud.",
     preview: true,
   });

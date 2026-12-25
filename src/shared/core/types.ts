@@ -58,7 +58,8 @@ export interface HassLike {
   areas: Record<string, HassArea>;
   floors?: Record<string, HassFloor>;
   user?: { is_admin: boolean; name?: string; id?: string } | null;
-  config?: { time_zone?: string; version?: string };
+  /** `state` is RUNNING once everything has loaded; until then entities can still be missing. */
+  config?: { time_zone?: string; version?: string; state?: string };
   callService(domain: string, service: string, data?: Attributes, target?: ServiceTarget): Promise<unknown>;
   callWS<T = unknown>(msg: { type: string; [key: string]: unknown }): Promise<T>;
   /** REST calls (the frontend's `hass.callApi`); saving an automation's config goes this way. */
